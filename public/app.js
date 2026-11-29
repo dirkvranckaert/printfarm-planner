@@ -3054,6 +3054,7 @@ async function scheduleQueueJob(jobId, mode, to) {
         { mode: 'at', to: to || res.target, reshove: true });
     }
     await renderCalendar();
+    await refreshOpenProjectViews(); // job leaves the project's QUEUED section
     notifyActiveConflict(res);
   } catch (err) {
     alert('Scheduling failed: ' + (err.message || 'Unknown error'));
@@ -4415,6 +4416,7 @@ function syncUrlToState({ replace = false } = {}) {
 // context menu that sets a status deliberately omits 'Paused' — it is a
 // system-only status; see #ctx-menu / .bs-status-btn in index.html.)
 const SO_STATUS_ORDER   = ['Planned', 'Awaiting', 'Awaiting Printer', 'Printing', 'Paused', 'Post Printing', 'Done'];
+const QUEUED_SECTION = 'Queued';   // leading section of the project detail view only
 const SO_EXPAND_DEFAULT = ['Awaiting Printer', 'Printing', 'Paused', 'Awaiting', 'Post Printing'];
 // Persisted set of collapsed sections so a live re-render keeps the user's
 // expand/collapse choices. null until the overview is first opened.
@@ -4470,7 +4472,9 @@ function renderStatusOverviewBody() {
 // project detail view. Groups `jobList` by status into SO_STATUS_ORDER sections
 // with per-section counts + job rows, honouring `collapsed` (a Set of collapsed
 // status names). Left-click a row -> jump to the job; right-click -> status menu.
-function renderStatusGroups(body, jobList, collapsed) {
+// `queuedList` (optional, project detail only) adds a leading QUEUED section for
+// unscheduled jobs; its rows get the SAME right-click menu as the main queue.
+function renderStatusGroups(body, jobList, collapsed, queuedList = null) {
   if (!body) return;
 
   const printerMap = Object.fromEntries(printers.map(p => [p.id, p]));
@@ -4483,6 +4487,33 @@ function renderStatusGroups(body, jobList, collapsed) {
   };
 
   let h = '';
+  if (queuedList) {
+    const expandedQ = !collapsed.has(QUEUED_SECTION);
+    h += `<div class="so-section so-section-queued">
+      <div class="so-section-header" data-so-status="${QUEUED_SECTION}">
+        <span class="job-status-badge" style="${statusBadgeStyle(QUEUED_SECTION)}">${QUEUED_SECTION}</span>
+        <span style="color:var(--text-muted);font-weight:400">${queuedList.length}</span>
+        <span class="so-section-toggle">${expandedQ ? '▲' : '▼'}</span>
+      </div>
+      <div class="so-section-body${expandedQ ? '' : ' hidden'}">`;
+    if (queuedList.length === 0) {
+      h += `<div class="so-empty">No queued jobs.</div>`;
+    } else {
+      queuedList.forEach(job => {
+        const printer = printerMap[job.printerId];
+        const dur = job.durationMins ?? 0;
+        const durLabel = dur > 0 ? `${Math.floor(dur / 60)}h ${dur % 60}m` : '—';
+        h += `<div class="so-row so-row-queued" data-job-id="${job.id}" data-printer="${job.printerId ?? ''}">
+          <span class="so-row-ordernr">${job.orderNr ? `#${escHtml(job.orderNr)}` : '—'}</span>
+          <span class="so-row-name">${escHtml(job.name)}</span>
+          <span class="so-row-customer">${job.customerName ? escHtml(job.customerName) : '—'}</span>
+          <span class="so-row-printer">${printer ? escHtml(printer.name) : '—'}</span>
+          <span class="so-row-date">${durLabel}</span>
+        </div>`;
+      });
+    }
+    h += `</div></div>`;
+  }
   SO_STATUS_ORDER.forEach(status => {
     const group = scheduled
       .filter(j => (j.status ?? 'Planned') === status)
@@ -4535,12 +4566,21 @@ function renderStatusGroups(body, jobList, collapsed) {
 
   // Left-click row → jump to job in day calendar.
   // Right-click row → status context menu (reuses #ctx-menu / showCtxMenu).
-  body.querySelectorAll('.so-row[data-job-id]').forEach(row => {
+  body.querySelectorAll('.so-row[data-job-id]:not(.so-row-queued)').forEach(row => {
     row.addEventListener('click', () => {
       closeModal('status-overview-modal');
       goToJob(parseInt(row.dataset.jobId));
     });
     row.addEventListener('contextmenu', e => showCtxMenu(e, parseInt(row.dataset.jobId)));
+  });
+  // Queued rows: a queued job has no calendar slot, so left-click opens it for
+  // editing; right-click = the main queue's scheduling menu (printer-bound only).
+  body.querySelectorAll('.so-row-queued').forEach(row => {
+    row.addEventListener('click', () => openJobModal(parseInt(row.dataset.jobId)));
+    row.addEventListener('contextmenu', e => {
+      if (!row.dataset.printer) return; // unassigned -> no menu, same as the queue panel
+      showQueueCtxMenu(e, parseInt(row.dataset.jobId));
+    });
   });
 }
 
@@ -4664,11 +4704,12 @@ async function openProjectDetail(projectId) {
 function renderProjectDetail(data) {
   const closed = data.project.status === 'closed';
   const jobs = data.jobs.filter(j => !j.queued);
+  const queuedJobs = data.jobs.filter(j => j.queued);
   const title = document.getElementById('project-detail-title');
   title.textContent = data.project.label + (closed ? ' (gesloten)' : '');
   // The detail view reuses the Job Status Overview rendering, filtered to this
   // project's jobs.
-  renderStatusGroups(document.getElementById('project-detail-body'), jobs, pdCollapsed);
+  renderStatusGroups(document.getElementById('project-detail-body'), jobs, pdCollapsed, queuedJobs);
   // Hide the "Close project" control for an already-closed project.
   document.getElementById('btn-close-project').classList.toggle('hidden', closed);
   // "Verwijder project" only for a truly EMPTY project: gate on the UNFILTERED

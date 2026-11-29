@@ -327,6 +327,21 @@ describe('project routes (integration)', () => {
     expect(r.body.jobs).toHaveLength(2);
   });
 
+  test('GET /api/projects/:id includes QUEUED jobs (queued=1) linked to the project', async () => {
+    await post('/api/jobs', { printerId, name: 'Sched', start: '2026-08-04T08:00', end: '2026-08-04T09:00', project: 'WithQueue' });
+    const q = await post('/api/jobs', { printerId, name: 'Queued', queued: true, durationMins: 90, project: 'WithQueue' });
+    const r = await request(server).get('/api/projects/withqueue').set('Cookie', authCookie);
+    expect(r.status).toBe(200);
+    expect(r.body.jobs).toHaveLength(2);
+    const qj = r.body.jobs.find(j => j.id === q.body.id);
+    expect(qj.queued).toBe(1);
+    expect(qj.project_id).toBe('withqueue');
+    expect(qj.start).toBe('');
+    // Summary counters intentionally stay scheduled-only (queued has no bucket yet).
+    const list = await request(server).get('/api/projects').set('Cookie', authCookie);
+    expect(list.body.find(p => p.id === 'withqueue').total).toBe(1);
+  });
+
   test('GET /api/projects returns sorted summaries with counts', async () => {
     await post('/api/jobs', { printerId, name: 'Y1', start: '2026-08-04T08:00', end: '2026-08-04T09:00', project: 'Counts' });
     const r = await request(server).get('/api/projects').set('Cookie', authCookie);
