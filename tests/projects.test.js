@@ -155,13 +155,22 @@ describe('counts / buckets', () => {
     expect(c).toMatchObject({ toPrint: 2, busy: 1, done: 2, total: 5 });
   });
 
-  test('queued jobs are excluded from counts', () => {
+  test('queued jobs are counted (to-print bucket) like any other job', () => {
     const db = makeDb();
     projects.resolveProject({ db, name: 'Q' });
     addJob(db, 'Planned', 'q', 1); // queued
     addJob(db, 'Planned', 'q', 0);
     const c = projects.countsByProject(db)['q'];
-    expect(c.total).toBe(1);
+    expect(c).toMatchObject({ toPrint: 2, busy: 0, done: 0, total: 2 });
+  });
+
+  test('a project with only queued jobs is active (sort group 0), not completed', () => {
+    const db = makeDb();
+    projects.resolveProject({ db, name: 'OnlyQ' });
+    addJob(db, 'Planned', 'onlyq', 1);
+    const s = projects.summaries(db).find(x => x.id === 'onlyq');
+    expect(s).toMatchObject({ toPrint: 1, total: 1, active: true });
+    expect(projects.sortGroup(s)).toBe(0);
   });
 });
 
@@ -325,6 +334,21 @@ describe('project routes (integration)', () => {
     expect(r.status).toBe(200);
     expect(r.body.project.label).toBe('Grouped');
     expect(r.body.jobs).toHaveLength(2);
+  });
+
+  test('GET /api/projects/:id includes QUEUED jobs (queued=1) linked to the project', async () => {
+    await post('/api/jobs', { printerId, name: 'Sched', start: '2026-08-04T08:00', end: '2026-08-04T09:00', project: 'WithQueue' });
+    const q = await post('/api/jobs', { printerId, name: 'Queued', queued: true, durationMins: 90, project: 'WithQueue' });
+    const r = await request(server).get('/api/projects/withqueue').set('Cookie', authCookie);
+    expect(r.status).toBe(200);
+    expect(r.body.jobs).toHaveLength(2);
+    const qj = r.body.jobs.find(j => j.id === q.body.id);
+    expect(qj.queued).toBe(1);
+    expect(qj.project_id).toBe('withqueue');
+    expect(qj.start).toBe('');
+    // Summary counters include queued jobs (scheduled + queued = 2).
+    const list = await request(server).get('/api/projects').set('Cookie', authCookie);
+    expect(list.body.find(p => p.id === 'withqueue').total).toBe(2);
   });
 
   test('GET /api/projects returns sorted summaries with counts', async () => {
