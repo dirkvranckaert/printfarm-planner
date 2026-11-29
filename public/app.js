@@ -1122,6 +1122,11 @@ async function renderCalendar() {
   // Live-refresh the "Job Status" menu badge (post printing + paused count).
   updateStatusOverviewBadge();
 
+  // Every job mutation (edit, delete, drag, schedule, SSE / other-client update)
+  // ends in a calendar render: keep an open project dialog in sync, debounced so an
+  // SSE burst renders once. No-op when no project modal is open.
+  scheduleProjectViewsRefresh();
+
   // Clear mobile printer switcher when not in day view
   if (view !== 'day') document.getElementById('mobile-printer-switcher').innerHTML = '';
 
@@ -3042,22 +3047,35 @@ function hideQueueCtxMenu() {
 // default now, reshuffling behind it). Reuses the SAME reshove confirm dialog as
 // push-back / pull-forward: a needsReshove response opens confirmReshove and, on
 // confirm, retries with reshove:true (pinning the server's target for to-now).
+// One in-flight schedule per job id: a re-opened menu / double click must not send
+// a second POST for a job that is already being (or has been) scheduled.
+const _scheduleInFlight = new Set();
 async function scheduleQueueJob(jobId, mode, to) {
+  if (_scheduleInFlight.has(jobId)) return;
+  _scheduleInFlight.add(jobId);
   try {
-    const body = { mode };
-    if (mode === 'at' && to) body.to = to;
-    let res = await api('POST', `/api/jobs/${jobId}/schedule-from-queue`, body);
-    if (res && res.needsReshove) {
-      const ok = await confirmReshove();
-      if (!ok) return;
-      res = await api('POST', `/api/jobs/${jobId}/schedule-from-queue`,
-        { mode: 'at', to: to || res.target, reshove: true });
+    let res;
+    try {
+      const body = { mode };
+      if (mode === 'at' && to) body.to = to;
+      res = await api('POST', `/api/jobs/${jobId}/schedule-from-queue`, body);
+      if (res && res.needsReshove) {
+        const ok = await confirmReshove();
+        if (!ok) return;
+        res = await api('POST', `/api/jobs/${jobId}/schedule-from-queue`,
+          { mode: 'at', to: to || res.target, reshove: true });
+      }
+    } catch (err) {
+      alert('Scheduling failed: ' + (err.message || 'Unknown error'));
+      return;
     }
-    await renderCalendar();
-    await refreshOpenProjectViews(); // job leaves the project's QUEUED section
+    // The job is scheduled. Everything below is post-commit and best-effort: a
+    // failing refresh must never read as "Scheduling failed" nor hide the warning.
     notifyActiveConflict(res);
-  } catch (err) {
-    alert('Scheduling failed: ' + (err.message || 'Unknown error'));
+    try { await renderCalendar(); } catch (e) { console.warn('calendar refresh failed', e); }
+    await refreshOpenProjectViews(); // job leaves the project's QUEUED section
+  } finally {
+    _scheduleInFlight.delete(jobId);
   }
 }
 
@@ -4682,9 +4700,20 @@ async function refreshProjectsModalIfOpen() {
 // affect a project's view (status change, project reassign, project clear):
 // refresh whichever project modal is currently open. Each refresh is gated to
 // its own modal being open, so nothing renders that the user isn't looking at.
+// Best-effort: always post-commit work, so a failed GET is logged, never thrown
+// (callers must not report their own, already-committed mutation as failed). Safe
+// when no project modal is open (each refresh is gated on its modal).
 async function refreshOpenProjectViews() {
-  await refreshProjectDetailIfOpen();
-  await refreshProjectsModalIfOpen();
+  if (_projectViewsTimer) { clearTimeout(_projectViewsTimer); _projectViewsTimer = null; } // supersedes a pending one
+  try { await refreshProjectDetailIfOpen(); } catch (e) { console.warn('project detail refresh failed', e); }
+  try { await refreshProjectsModalIfOpen(); } catch (e) { console.warn('projects list refresh failed', e); }
+}
+
+// Coalesced variant for bursty triggers (SSE frames): one refresh per quiet window.
+let _projectViewsTimer = null;
+function scheduleProjectViewsRefresh(delay = 300) {
+  if (_projectViewsTimer) clearTimeout(_projectViewsTimer);
+  _projectViewsTimer = setTimeout(() => { _projectViewsTimer = null; refreshOpenProjectViews(); }, delay);
 }
 
 async function openProjectDetail(projectId) {
@@ -4702,6 +4731,9 @@ async function openProjectDetail(projectId) {
 // current pdCollapsed expand/collapse state intact). printers is already
 // populated by the app boot / overview.
 function renderProjectDetail(data) {
+  // Rows are about to be replaced: a shared queue menu opened on an old row must not
+  // outlive it (its job id could already be scheduled).
+  hideQueueCtxMenu();
   const closed = data.project.status === 'closed';
   const jobs = data.jobs.filter(j => !j.queued);
   const queuedJobs = data.jobs.filter(j => j.queued);

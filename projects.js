@@ -77,7 +77,10 @@ function deleteIfEmpty({ db, projectId }) {
   return { ok: true };
 }
 
-// Compute per-project counts keyed by project id. Job counts:
+// Compute per-project counts keyed by project id. QUEUED (unscheduled) jobs COUNT
+// like any other job, bucketed by status (a queued job is normally Planned =
+// to-print): `jobs X/Y` includes them and a project with queued jobs is active,
+// not completed. Job counts:
 // { toPrint, busy, done, total }. Item counts (only jobs with items NOT NULL
 // contribute): itemsTotal (Σ items), itemsDone (Σ items on Done jobs),
 // itemsBusy (Σ items on Printing/Post Printing jobs), itemsLost (Σ items_lost).
@@ -85,7 +88,7 @@ function deleteIfEmpty({ db, projectId }) {
 //   doneAdj  = max(0, itemsDone  − itemsLost)
 //   totalAdj = max(0, itemsTotal − itemsLost)
 function countsByProject(db) {
-  const rows = db.prepare("SELECT project_id AS pid, status, items, items_lost FROM jobs WHERE project_id IS NOT NULL AND (queued IS NULL OR queued=0)").all();
+  const rows = db.prepare("SELECT project_id AS pid, status, items, items_lost FROM jobs WHERE project_id IS NOT NULL").all();
   const map = {};
   for (const r of rows) {
     const m = map[r.pid] || (map[r.pid] = {
@@ -112,7 +115,7 @@ function countsByProject(db) {
   return map;
 }
 
-// Zero-counts shape for a project with no (non-queued) jobs.
+// Zero-counts shape for a project with no jobs.
 const ZERO_COUNTS = {
   toPrint: 0, busy: 0, done: 0, total: 0,
   itemsTotal: 0, itemsDone: 0, itemsBusy: 0, itemsLost: 0,
