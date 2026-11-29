@@ -15,6 +15,7 @@ const path = require('path');
 
 const HTML = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
 const APP = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+const RESHOVE = fs.readFileSync(path.join(__dirname, '..', 'public', 'reshoveMove.js'), 'utf8');
 
 const PROJECT = { id: 'kerst', label: 'Kerst', status: 'open' };
 // Both queued fixtures are Planned (like the scheduled one) on purpose: a partition
@@ -37,9 +38,13 @@ function boot() {
   window.EventSource = class { close() {} addEventListener() {} };
   window.alert = jest.fn();
   window.confirm = jest.fn(() => true);
-  window.eval(APP + `
+  window.eval(RESHOVE + ';' + APP + `
     ;window.__T__ = {
       renderProjectDetail, scheduleQueueJob, refreshOpenProjectViews, scheduleProjectViewsRefresh,
+      openProjectDetail, refreshProjectDetailIfOpen, openProjectsModal, refreshProjectsModalIfOpen,
+      pushBackJob, pullForwardJob, confirmReshove, closeReshoveModal,
+      inFlightSize(){ return _scheduleInFlight.size; },
+      pdId(){ return pdProjectId; },
       realRenderCalendar: renderCalendar,
       setupListeners,
       setPrinters(p){ printers = p; },
@@ -67,12 +72,13 @@ function boot() {
 // Stateful fake backend for the interaction tests.
 function makeFake(over = {}) {
   const fake = {
-    jobs: mkJobs(), calls: [], postResult: {}, postGate: null, getFails: false, ...over,
+    jobs: mkJobs(), calls: [], bodies: [], postResult: {}, postGate: null, getFails: false, ...over,
   };
-  fake.api = async (method, url) => {
+  fake.api = async (method, url, body) => {
     fake.calls.push(`${method} ${url}`);
     const m = /^\/api\/jobs\/(\d+)\/schedule-from-queue$/.exec(url);
     if (method === 'POST' && m) {
+      fake.bodies.push(body);
       if (fake.postGate) await fake.postGate;
       const j = fake.jobs.find(x => x.id === Number(m[1]));
       j.queued = 0; j.start = '2026-08-05T08:00'; j.end = '2026-08-05T09:30';
@@ -169,12 +175,40 @@ describe('scheduling from the project dialog (real menu action)', () => {
     document.getElementById('qctx-earliest').click();
     await flush(); await flush();
     expect(posts(fake)).toEqual(['POST /api/jobs/2/schedule-from-queue']);
+    expect(fake.bodies).toEqual([{ mode: 'earliest' }]);
     // Real refresh (GET + re-render): row 2 is no longer a queued row, the other stays.
     expect(document.querySelector('.so-row-queued[data-job-id="2"]')).toBeNull();
     expect(document.querySelector('.so-row-queued[data-job-id="3"]')).not.toBeNull();
     expect(row(2)).not.toBeNull(); // now listed under its status section
     expect(document.querySelector('.so-section-queued .so-section-header').textContent).toContain('1');
     expect(window.alert).not.toHaveBeenCalled();
+  });
+
+  test('each menu action sends its own body: earliest / now / date & time', async () => {
+    const T = boot();
+    const fake = makeFake();
+    openDialog(T, fake);
+    const reopen = () => { fake.jobs = mkJobs(); openDialog(T, fake); };
+
+    rightClick(row(2));
+    document.getElementById('qctx-earliest').click();
+    await flush(); await flush();
+    expect(fake.bodies[0]).toEqual({ mode: 'earliest' });
+
+    reopen();
+    rightClick(row(2));
+    document.getElementById('qctx-now').click();
+    await flush(); await flush();
+    expect(fake.bodies[1]).toEqual({ mode: 'at' }); // no `to`: server uses "now"
+
+    reopen();
+    rightClick(row(2));
+    document.getElementById('qctx-at').click();
+    document.getElementById('queue-at-datetime').value = '2026-08-06T10:15';
+    document.getElementById('queue-at-confirm').click();
+    await flush(); await flush();
+    expect(fake.bodies[2]).toEqual({ mode: 'at', to: '2026-08-06T10:15' });
+    expect(fake.bodies).toHaveLength(3);
   });
 
   test('refresh failure AFTER a successful schedule keeps the conflict warning, no "Scheduling failed"', async () => {
@@ -278,5 +312,288 @@ describe('open project dialog stays in sync on every job change', () => {
   test('renderCalendar wires the debounced project refresh (source guard)', () => {
     const body = APP.slice(APP.indexOf('async function renderCalendar()'), APP.indexOf('function updateHeader()'));
     expect(body).toContain('scheduleProjectViewsRefresh()');
+  });
+});
+
+// Manually settled promise.
+const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+const titleText = () => document.getElementById('project-detail-title').textContent;
+const OTHER = { id: 'other', label: 'Other', status: 'open' };
+
+describe('concurrent reshove prompts (shared confirmReshove)', () => {
+  // Both queued jobs need the reshove confirm: the first POST answers needsReshove,
+  // the retry (reshove:true) succeeds.
+  function reshoveFake() {
+    const fake = makeFake({ jobs: [...mkJobs(), { id: 4, name: 'Bound queued 2', queued: 1, status: 'Planned', printerId: 1, start: '', end: '', durationMins: 60 }] });
+    const base = fake.api;
+    fake.api = async (method, url, body) => {
+      const m = /^\/api\/jobs\/(\d+)\/schedule-from-queue$/.exec(url);
+      if (method === 'POST' && m && !(body && body.reshove)) {
+        fake.calls.push(`${method} ${url}`); fake.bodies.push(body);
+        return { needsReshove: true, target: '2026-08-05T08:00' };
+      }
+      return base(method, url, body);
+    };
+    return fake;
+  }
+  const modalHidden = () => document.getElementById('reshove-modal').classList.contains('hidden');
+
+  test('two overlapping prompts both settle, in-flight set empties, retry works', async () => {
+    const T = boot();
+    const fake = reshoveFake();
+    T.setApi(fake.api);
+    const a = T.scheduleQueueJob(2, 'earliest');
+    const b = T.scheduleQueueJob(4, 'earliest');
+    await flush(); await flush();
+    expect(T.inFlightSize()).toBe(2);
+    expect(modalHidden()).toBe(false);
+    T.closeReshoveModal(true);          // answers prompt #1 (job 2)
+    await flush(); await flush();
+    expect(modalHidden()).toBe(false);  // prompt #2 (job 4) now shown, not lost
+    T.closeReshoveModal(true);          // answers prompt #2
+    await Promise.all([a, b]);          // would hang forever if a prompt were overwritten
+    expect(T.inFlightSize()).toBe(0);
+    expect(fake.bodies.filter(x => x && x.reshove)).toHaveLength(2);
+    // Retrying a job later is not silently swallowed.
+    fake.jobs.find(j => j.id === 2).queued = 1;
+    const before = posts(fake).length;
+    const c = T.scheduleQueueJob(2, 'earliest');
+    await flush(); await flush();
+    T.closeReshoveModal(false);
+    await c;
+    expect(posts(fake).length).toBeGreaterThan(before);
+    expect(T.inFlightSize()).toBe(0);
+  });
+
+  test('cancelling the first prompt still shows and settles the second', async () => {
+    const T = boot();
+    const fake = reshoveFake();
+    T.setApi(fake.api);
+    const a = T.scheduleQueueJob(2, 'earliest');
+    const b = T.scheduleQueueJob(4, 'earliest');
+    await flush(); await flush();
+    T.closeReshoveModal(false);
+    await flush(); await flush();
+    expect(modalHidden()).toBe(false);
+    T.closeReshoveModal(true);
+    await Promise.all([a, b]);
+    expect(T.inFlightSize()).toBe(0);
+    expect(fake.bodies.filter(x => x && x.reshove)).toHaveLength(1); // only job 4 retried
+  });
+
+  test('push-back and pull-forward share the same serialized prompt', async () => {
+    const T = boot();
+    const seen = [];
+    T.setApi(async (method, url, body) => {
+      seen.push(`${url} ${JSON.stringify(body)}`);
+      return body && body.reshove ? { reshoved: true, updatedCount: 1 } : { needsReshove: true, target: '2026-08-05T08:00' };
+    });
+    const a = T.pushBackJob(7, null);
+    const b = T.pullForwardJob(8, null, null);
+    await flush(); await flush();
+    T.closeReshoveModal(true);
+    await flush(); await flush();
+    T.closeReshoveModal(true);
+    await Promise.all([a, b]);             // both settle
+    expect(seen.filter(s => s.includes('"reshove":true'))).toHaveLength(2);
+    expect(modalHidden()).toBe(true);
+  });
+});
+
+describe('post-commit isolation for push-back / pull-forward', () => {
+  test.each([
+    ['pushBackJob', 'Push back failed'],
+    ['pullForwardJob', 'Pull forward failed'],
+  ])('%s: calendar failure after a committed move keeps the warning, no "%s"', async (fn, failMsg) => {
+    const T = boot();
+    T.setApi(async () => ({ activeConflict: true, updatedCount: 1 }));
+    T.setCalendar(async () => { throw new Error('calendar 500'); });
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    await T[fn](5, null, null);
+    const msgs = window.alert.mock.calls.map(c => String(c[0]));
+    expect(msgs.some(m => m.includes('overlaps a running print'))).toBe(true);
+    expect(msgs.some(m => m.includes(failMsg))).toBe(false);
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  test.each([['pushBackJob', 'Push back failed: boom'], ['pullForwardJob', 'Pull forward failed: boom']])(
+    '%s: a real move failure (POST rejects) is still reported', async (fn, msg) => {
+      const T = boot();
+      T.setApi(async () => { throw new Error('boom'); });
+      await T[fn](5, null, null);
+      expect(window.alert.mock.calls.map(c => String(c[0]))).toEqual([msg]);
+    });
+});
+
+describe('project detail: stale async responses are dropped', () => {
+  test('A -> B swap: slow GET for A never repaints B', async () => {
+    const T = boot();
+    const gateA = deferred();
+    const staleA = { project: PROJECT, jobs: mkJobs().map(j => ({ ...j })) };
+    T.setApi(async (m, url) => {
+      if (url === '/api/projects/kerst') { await gateA.promise; return staleA; }
+      if (url === '/api/projects/other') return { project: OTHER, jobs: [] };
+      return {};
+    });
+    T.openDetail('kerst');
+    document.getElementById('project-detail-modal').classList.remove('hidden');
+    T.renderProjectDetail({ project: PROJECT, jobs: [] });
+    const refreshA = T.refreshProjectDetailIfOpen();           // slow GET for A in flight
+    await T.openProjectDetail('other');                        // user opens B meanwhile
+    expect(titleText()).toBe('Other');
+    expect(T.pdId()).toBe('other');
+    gateA.resolve(); await refreshA;                           // A's response lands late
+    expect(titleText()).toBe('Other');                         // B is not overwritten
+    expect(document.querySelector('.so-row-queued')).toBeNull();
+    expect(document.getElementById('project-detail-body').textContent).not.toContain('Bound queued');
+  });
+
+  test('responses arriving out of order: the older one never restores a stale Queued row', async () => {
+    const T = boot();
+    const gates = [deferred(), deferred()];
+    let n = 0;
+    const stale = { project: PROJECT, jobs: mkJobs().map(j => ({ ...j })) };                       // job 2 still queued
+    const fresh = { project: PROJECT, jobs: mkJobs().map(j => (j.id === 2 ? { ...j, queued: 0, start: '2026-08-05T08:00' } : { ...j })) };
+    T.setApi(async (m, url) => {
+      if (url !== '/api/projects/kerst') return {};
+      const i = n++; await gates[i].promise; return i === 0 ? stale : fresh;
+    });
+    T.openDetail('kerst');
+    document.getElementById('project-detail-modal').classList.remove('hidden');
+    T.renderProjectDetail(stale);
+    const r1 = T.refreshProjectDetailIfOpen();
+    const r2 = T.refreshProjectDetailIfOpen();
+    gates[1].resolve(); await r2;                              // newer response first
+    expect(document.querySelector('.so-row-queued[data-job-id="2"]')).toBeNull();
+    gates[0].resolve(); await r1;                              // older one lands late
+    expect(document.querySelector('.so-row-queued[data-job-id="2"]')).toBeNull();
+    expect(row(2)).not.toBeNull();
+  });
+
+  test('closing the dialog during the GET: the response is dropped', async () => {
+    const T = boot();
+    const gate = deferred();
+    T.setApi(async () => { await gate.promise; return { project: PROJECT, jobs: mkJobs() }; });
+    T.openDetail('kerst');
+    document.getElementById('project-detail-modal').classList.remove('hidden');
+    document.getElementById('project-detail-body').innerHTML = '<i id="sentinel"></i>';
+    const r = T.refreshProjectDetailIfOpen();
+    document.getElementById('project-detail-modal').classList.add('hidden');
+    gate.resolve(); await r;
+    expect(document.getElementById('sentinel')).not.toBeNull(); // not repainted
+  });
+
+  test('close + reopen the same project during the GET: the older response is dropped', async () => {
+    const T = boot();
+    const gate = deferred();
+    let calls = 0;
+    T.setApi(async () => {
+      const i = calls++;
+      if (i === 0) { await gate.promise; return { project: PROJECT, jobs: mkJobs() }; } // stale refresh
+      return { project: PROJECT, jobs: [] };                                              // reopen
+    });
+    T.openDetail('kerst');
+    document.getElementById('project-detail-modal').classList.remove('hidden');
+    const r = T.refreshProjectDetailIfOpen();
+    await T.openProjectDetail('kerst');                         // closes/reopens: new session
+    gate.resolve(); await r;
+    expect(document.querySelector('.so-row-queued')).toBeNull(); // stale rows never painted
+  });
+
+  test('dialog project changed during the GET: the response for the old project is dropped', async () => {
+    const T = boot();
+    const gate = deferred();
+    T.setApi(async () => { await gate.promise; return { project: PROJECT, jobs: mkJobs() }; });
+    T.openDetail('kerst');
+    document.getElementById('project-detail-modal').classList.remove('hidden');
+    document.getElementById('project-detail-body').innerHTML = '<i id="sentinel"></i>';
+    const r = T.refreshProjectDetailIfOpen();
+    T.openDetail('other');
+    gate.resolve(); await r;
+    expect(document.getElementById('sentinel')).not.toBeNull();
+  });
+
+  test('two rapid opens: the slower first open does not win', async () => {
+    const T = boot();
+    const g = deferred();
+    T.setApi(async (m, url) => {
+      if (url === '/api/projects/kerst') { await g.promise; return { project: PROJECT, jobs: [] }; }
+      return { project: OTHER, jobs: [] };
+    });
+    const first = T.openProjectDetail('kerst');
+    await T.openProjectDetail('other');
+    g.resolve(); await first;
+    expect(T.pdId()).toBe('other');
+    expect(titleText()).toBe('Other');
+  });
+});
+
+describe('background refresh never changes visibility of the Projecten list', () => {
+  const LIST = [{ id: 'kerst', label: 'Kerst', status: 'open', done: 1, total: 2, busy: 0 }];
+  const modal = () => document.getElementById('projects-modal');
+
+  test('closing the list during a background refresh keeps it closed', async () => {
+    const T = boot();
+    const gate = deferred();
+    let n = 0;
+    T.setApi(async () => { if (n++ === 0) return LIST; await gate.promise; return LIST; });
+    await T.openProjectsModal();
+    expect(modal().classList.contains('hidden')).toBe(false);
+    document.getElementById('projects-body').innerHTML = '<i id="sentinel"></i>';
+    const r = T.refreshProjectsModalIfOpen();                   // GET in flight
+    modal().classList.add('hidden');                            // user closes it
+    gate.resolve(); await r;
+    expect(modal().classList.contains('hidden')).toBe(true);    // not re-shown
+    expect(document.getElementById('sentinel')).not.toBeNull(); // nor repainted
+  });
+
+  test('close + reopen during a refresh: only the reopen paints (no stale repaint)', async () => {
+    const T = boot();
+    const gate = deferred();
+    let n = 0;
+    const OLD = [{ id: 'old', label: 'OldList', status: 'open', done: 0, total: 1, busy: 0 }];
+    T.setApi(async () => {
+      const i = n++;
+      if (i === 0) return LIST;
+      if (i === 1) { await gate.promise; return OLD; }          // slow refresh
+      return LIST;                                              // reopen
+    });
+    await T.openProjectsModal();
+    const r = T.refreshProjectsModalIfOpen();
+    modal().classList.add('hidden');
+    await T.openProjectsModal();
+    gate.resolve(); await r;
+    expect(document.getElementById('projects-body').textContent).toContain('Kerst');
+    expect(document.getElementById('projects-body').textContent).not.toContain('OldList');
+  });
+
+  test('refresh on a never-opened list does nothing (no GET, stays hidden)', async () => {
+    const T = boot();
+    const fake = makeFake();
+    T.setApi(fake.api);
+    await T.refreshProjectsModalIfOpen();
+    expect(fake.calls).toEqual([]);
+    expect(modal().classList.contains('hidden')).toBe(true);
+  });
+
+  test('older refresh response arriving after a newer one is dropped', async () => {
+    const T = boot();
+    const gates = [deferred(), deferred()];
+    let n = 0;
+    const OLD = [{ id: 'old', label: 'OldList', status: 'open', done: 0, total: 1, busy: 0 }];
+    T.setApi(async () => {
+      const i = n++;
+      if (i === 0) return LIST;
+      await gates[i - 1].promise;
+      return i === 1 ? OLD : LIST;
+    });
+    await T.openProjectsModal();
+    const r1 = T.refreshProjectsModalIfOpen();
+    const r2 = T.refreshProjectsModalIfOpen();
+    gates[1].resolve(); await r2;
+    gates[0].resolve(); await r1;
+    expect(document.getElementById('projects-body').textContent).toContain('Kerst');
+    expect(document.getElementById('projects-body').textContent).not.toContain('OldList');
   });
 });

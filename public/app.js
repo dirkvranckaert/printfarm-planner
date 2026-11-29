@@ -3144,18 +3144,22 @@ function getJobStatus() {
 // datetime. If `to` is null, the server uses the current moment. Silent hours and
 // pre/post-processing buffers are honored server-side.
 async function pushBackJob(jobId, to) {
+  let res;
   try {
     const body = to ? { to } : {};
-    const res = await performTimedMove({ api, path: `/api/jobs/${jobId}/push-back`, body, confirmReshove });
-    if (res.cancelled) return;
-    await renderCalendar();
-    notifyActiveConflict(res);
-    if (res && res.updatedCount === 0 && !res.reshoved) {
-      // Nothing moved — likely because the requested time is earlier than the current start.
-      alert('Nothing to push: the selected time is earlier than the job\u2019s current start.');
-    }
+    res = await performTimedMove({ api, path: `/api/jobs/${jobId}/push-back`, body, confirmReshove });
   } catch (e) {
     alert('Push back failed: ' + (e.message || 'Unknown error'));
+    return;
+  }
+  if (res.cancelled) return;
+  // The move is committed. Everything below is post-commit and best-effort: a failing
+  // calendar refresh must never read as "Push back failed" nor hide the conflict warning.
+  notifyActiveConflict(res);
+  try { await renderCalendar(); } catch (e) { console.warn('calendar refresh failed', e); }
+  if (res && res.updatedCount === 0 && !res.reshoved) {
+    // Nothing moved — likely because the requested time is earlier than the current start.
+    alert('Nothing to push: the selected time is earlier than the job\u2019s current start.');
   }
 }
 
@@ -3182,20 +3186,23 @@ function closePushBackModal() {
 // (tight-pack) starting at the given datetime. `to` and `windowEnd` may be
 // null; the server then uses defaults (to=now, windowEnd=to+24h).
 async function pullForwardJob(jobId, to, windowEnd, moveChain) {
+  let res;
   try {
     const body = {};
     if (to) body.to = to;
     if (windowEnd) body.windowEnd = windowEnd;
     if (moveChain) body.moveChain = true;
-    const res = await performTimedMove({ api, path: `/api/jobs/${jobId}/pull-forward`, body, confirmReshove });
-    if (res.cancelled) return;
-    await renderCalendar();
-    notifyActiveConflict(res);
-    if (res && res.updatedCount === 0 && !res.reshoved) {
-      alert('Nothing to pull forward: the selected time isn\u2019t earlier than the job\u2019s current start, or nothing can move any earlier.');
-    }
+    res = await performTimedMove({ api, path: `/api/jobs/${jobId}/pull-forward`, body, confirmReshove });
   } catch (e) {
     alert('Pull forward failed: ' + (e.message || 'Unknown error'));
+    return;
+  }
+  if (res.cancelled) return;
+  // Committed move: post-commit work is best-effort (see pushBackJob).
+  notifyActiveConflict(res);
+  try { await renderCalendar(); } catch (e) { console.warn('calendar refresh failed', e); }
+  if (res && res.updatedCount === 0 && !res.reshoved) {
+    alert('Nothing to pull forward: the selected time isn\u2019t earlier than the job\u2019s current start, or nothing can move any earlier.');
   }
 }
 
@@ -3259,12 +3266,19 @@ function closePullForwardModal() {
 
 // Custom confirm dialog shown when a timed move can't land at the requested slot
 // without reshuffling. Resolves true if the user opts to re-shove the schedule.
+// Prompts are SERIALIZED: callers can overlap (per-job schedule locks, push-back,
+// pull-forward) but the dialog and its single resolver slot serve one prompt at a
+// time. A later caller waits until the earlier one is answered, so no pending promise
+// is ever overwritten and no caller is stranded before its `finally`.
 let _reshoveResolve = null;
+let _reshoveQueue = Promise.resolve();
 function confirmReshove() {
-  return new Promise((resolve) => {
+  const prompt = _reshoveQueue.then(() => new Promise((resolve) => {
     _reshoveResolve = resolve;
     document.getElementById('reshove-modal').classList.remove('hidden');
-  });
+  }));
+  _reshoveQueue = prompt; // never rejects: only closeReshoveModal settles it
+  return prompt;
 }
 function closeReshoveModal(confirmed) {
   document.getElementById('reshove-modal').classList.add('hidden');
@@ -4632,9 +4646,12 @@ let pdProjectId = null;                 // project id shown in the detail modal
 let pdCollapsed = null;                 // per-status collapsed set for the detail view
 
 // Fetch the sorted project summaries and refresh the id->label cache.
+// A response that is no longer the latest request never overwrites the cache.
+let _projectsFetchGen = 0;
 async function fetchProjects() {
+  const gen = ++_projectsFetchGen;
   const list = await api('GET', '/api/projects');
-  projectsById = Object.fromEntries(list.map(p => [p.id, p]));
+  if (gen === _projectsFetchGen) projectsById = Object.fromEntries(list.map(p => [p.id, p]));
   return list;
 }
 
@@ -4667,8 +4684,21 @@ function projectCounterHtml(p) {
   return `${jobLine}${itemsLine}`;
 }
 
+// Session = one user-driven open of the Projecten list; gen = one background refresh
+// of it. An in-flight response is applied only while its session (and, for refreshes,
+// its generation) is still current, so a stale GET can't repaint or re-show the list.
+let _projectsSession = 0;
+let _projectsGen = 0;
 async function openProjectsModal() {
+  const session = ++_projectsSession;
   const list = await fetchProjects();
+  if (session !== _projectsSession) return; // a newer open superseded this one
+  renderProjectsList(list);
+  document.getElementById('projects-modal').classList.remove('hidden');
+}
+
+// Paint the list rows + badge. Never changes the modal's visibility.
+function renderProjectsList(list) {
   setMenuBadge('projects-badge', list.filter(p => p.status !== 'closed').length);
   const body = document.getElementById('projects-body');
   if (list.length === 0) {
@@ -4686,14 +4716,20 @@ async function openProjectsModal() {
       row.addEventListener('click', () => openProjectDetail(row.dataset.projectId));
     });
   }
-  document.getElementById('projects-modal').classList.remove('hidden');
 }
 
 // Re-fetch + re-render the Projecten list in place when it is open, so the
-// per-project counters stay live after a job status/project change.
+// per-project counters stay live after a job status/project change. Background
+// work: only repaints, and only if the SAME modal session is still open when the
+// response lands (closing it mid-GET must stay closed). Never shows the modal.
 async function refreshProjectsModalIfOpen() {
   const modal = document.getElementById('projects-modal');
-  if (modal && !modal.classList.contains('hidden')) await openProjectsModal();
+  if (!modal || modal.classList.contains('hidden')) return;
+  const session = _projectsSession;
+  const gen = ++_projectsGen;
+  const list = await fetchProjects();
+  if (session !== _projectsSession || gen !== _projectsGen || modal.classList.contains('hidden')) return;
+  renderProjectsList(list);
 }
 
 // Single entry point after any context-menu / bottom-sheet job mutation that can
@@ -4716,9 +4752,16 @@ function scheduleProjectViewsRefresh(delay = 300) {
   _projectViewsTimer = setTimeout(() => { _projectViewsTimer = null; refreshOpenProjectViews(); }, delay);
 }
 
+// Session = one user-driven open of the detail dialog; gen = one in-place refresh.
+// A response is applied only if it still belongs to the current dialog: same session,
+// same project, modal still open, and (refreshes) the latest request. Otherwise a slow
+// GET for project A could repaint project B's dialog or resurrect a stale Queued row.
+let _pdSession = 0;
+let _pdGen = 0;
 async function openProjectDetail(projectId) {
+  const session = ++_pdSession; // invalidates refreshes still in flight for the previous dialog
   const data = await api('GET', `/api/projects/${encodeURIComponent(projectId)}`);
-  if (!data) return;
+  if (!data || session !== _pdSession) return; // a newer open superseded this one
   pdProjectId = data.project.id;
   // Reuse the same expand-default as the status overview.
   pdCollapsed = new Set(SO_STATUS_ORDER.filter(s => !SO_EXPAND_DEFAULT.includes(s)));
@@ -4756,8 +4799,12 @@ function renderProjectDetail(data) {
 async function refreshProjectDetailIfOpen() {
   const modal = document.getElementById('project-detail-modal');
   if (!modal || modal.classList.contains('hidden') || pdProjectId === null) return;
-  const data = await api('GET', `/api/projects/${encodeURIComponent(pdProjectId)}`);
-  if (!data) return;
+  const session = _pdSession;
+  const projectId = pdProjectId;
+  const gen = ++_pdGen;
+  const data = await api('GET', `/api/projects/${encodeURIComponent(projectId)}`);
+  if (!data || session !== _pdSession || gen !== _pdGen
+      || pdProjectId !== projectId || modal.classList.contains('hidden')) return;
   renderProjectDetail(data);
 }
 
