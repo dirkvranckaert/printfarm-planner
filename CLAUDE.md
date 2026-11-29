@@ -93,6 +93,18 @@ Dirk (primary), potentially other Printseed users. Accessed via browser (PWA-cap
 - **Day header/body alignment** — depends on `--day-sbw` (body scrollbar width, kept in sync by ResizeObserver via `observeDayScroll`/`disconnectDayScroll`) and on the gear (`.day-settings-btn`) being `position:absolute`. Never put header elements in the flex flow.
 - **Status cards** — `--ps-cols` = visible printer count (set in `renderStatusPanel`); panel `padding-left` = `var(--time-col-w)` so card N sits over day column N; min card width 220px, wraps below.
 
+## AMS spool level (#10)
+
+- **Source:** MQTT `print.ams.ams[].tray[]` → `remain` → `remainPct`, `tray_weight` → `trayWeight` (`bambu.js` `parseAms`; ext spool `vt_tray` same). Slot tile in printer status popup (`public/app.js`) fills spool colour bottom-up.
+- **Math:** `public/amsLevel.js` (browser global `amsLevel` + `module.exports`; pure: `fillPct`, `grams`, `tooltip`). `tests/ams-level.test.js` imports THIS module, no mirror — keep it so.
+- **12% min band** (`MIN_BAND`): fill height = `max(remain, 12)%` so near-empty spool keeps colour.
+- **Unknown → full tile** (old look): `remain` `-1`/null/NaN. Tooltip `PLA · remaining unknown`; grams omitted when `tray_weight` ≤0/missing.
+- **Empty-tray quirk:** empty tray reports `tray_type` `""` + `tray_weight` `"0"` (string). `isEmpty` = no material + no colour → slot `Empty`, tile unchanged.
+- **Limit:** accurate `remain` = Bambu RFID spool only. Third-party spool → unknown/stale `remain`; user must "update remaining filament" in Bambu Studio/printer screen, else tile shows stale level.
+- **Debug:** `BAMBU_AMS_DEBUG=true` dumps raw AMS/`vt_tray` payloads to log (`[Bambu]`). Check real payload before touching mapping.
+- **Verified:** H2C (`print.ams.ams[].tray[]` dump, Apr 2026: RFID `remain` 91/75/59/30, `tray_weight` "1000"). P1S, A1 Mini: NOT verified, same shape assumed.
+- **H3C (prod printer id 4, favourite=1):** NOT verified. Prod `printers` table has both `Bambulab H2C` + `Bambulab H3C`; local dev `data/planner.db` only has P1S/H2C/A1 Mini (stale copy — never use it as prod evidence; query prod read-only). `parseAms` is generic (any unit/tray count) but label = array position (`A`,`B`…) + `slotIdx+1`, and active-slot fallback assumes 4 trays/unit (`unitId*4+slotIdx`); a 9-slot `A1–A9` layout may be one unit or HT units — dump with `BAMBU_AMS_DEBUG=true` first.
+
 ## Coding conventions
 
 - **Code, comments, commits, docs:** English
