@@ -318,6 +318,8 @@ describe('open project dialog stays in sync on every job change', () => {
 // Manually settled promise.
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
 const titleText = () => document.getElementById('project-detail-title').textContent;
+// Dismiss through the real header X control (same handler as Close / backdrop).
+const closeViaX = id => document.querySelector(`#${id} .modal-close[data-close="${id}"]`).click();
 const OTHER = { id: 'other', label: 'Other', status: 'open' };
 
 describe('concurrent reshove prompts (shared confirmReshove)', () => {
@@ -379,6 +381,19 @@ describe('concurrent reshove prompts (shared confirmReshove)', () => {
     await Promise.all([a, b]);
     expect(T.inFlightSize()).toBe(0);
     expect(fake.bodies.filter(x => x && x.reshove)).toHaveLength(1); // only job 4 retried
+  });
+
+  test('a prompt whose setup throws rejects its caller but does not poison later prompts', async () => {
+    const T = boot();
+    const el = document.getElementById('reshove-modal');
+    el.id = 'reshove-modal-gone';                               // DOM op inside the executor throws
+    await expect(T.confirmReshove()).rejects.toThrow();
+    el.id = 'reshove-modal';
+    const next = T.confirmReshove();
+    await flush(); await flush();
+    expect(modalHidden()).toBe(false);                          // next prompt still shows
+    T.closeReshoveModal(true);
+    await expect(next).resolves.toBe(true);                     // and settles
   });
 
   test('push-back and pull-forward share the same serialized prompt', async () => {
@@ -496,9 +511,43 @@ describe('project detail: stale async responses are dropped', () => {
     T.openDetail('kerst');
     document.getElementById('project-detail-modal').classList.remove('hidden');
     const r = T.refreshProjectDetailIfOpen();
-    await T.openProjectDetail('kerst');                         // closes/reopens: new session
+    closeViaX('project-detail-modal');                          // real dismissal first
+    expect(document.getElementById('project-detail-modal').classList.contains('hidden')).toBe(true);
+    await T.openProjectDetail('kerst');                         // then reopen
+    expect(document.getElementById('project-detail-modal').classList.contains('hidden')).toBe(false);
     gate.resolve(); await r;
     expect(document.querySelector('.so-row-queued')).toBeNull(); // stale rows never painted
+  });
+
+  // One token: a slow OPEN for the same project must not overwrite a newer refresh.
+  test('slow open for A, newer refresh for A resolves first: the stale open is dropped', async () => {
+    const T = boot();
+    const gate = deferred();
+    let n = 0;
+    const stale = { project: PROJECT, jobs: mkJobs().map(j => ({ ...j })) };   // job 2 still queued
+    const fresh = { project: PROJECT, jobs: mkJobs().map(j => (j.id === 2 ? { ...j, queued: 0, start: '2026-08-05T08:00' } : { ...j })) };
+    T.setApi(async () => { if (n++ === 0) { await gate.promise; return stale; } return fresh; });
+    T.openDetail('kerst');
+    document.getElementById('project-detail-modal').classList.remove('hidden');
+    const open = T.openProjectDetail('kerst');                  // slow open (captured queued job)
+    await T.refreshProjectDetailIfOpen();                       // post-schedule refresh lands first
+    expect(document.querySelector('.so-row-queued[data-job-id="2"]')).toBeNull();
+    gate.resolve(); await open;                                 // stale open lands late
+    expect(document.querySelector('.so-row-queued[data-job-id="2"]')).toBeNull();
+    expect(row(2)).not.toBeNull();
+  });
+
+  test('dismissing the dialog while an open is pending: the response never re-shows it', async () => {
+    const T = boot();
+    const gate = deferred();
+    T.setApi(async () => { await gate.promise; return { project: PROJECT, jobs: mkJobs() }; });
+    T.openDetail('kerst');
+    document.getElementById('project-detail-modal').classList.remove('hidden');
+    const open = T.openProjectDetail('kerst');
+    closeViaX('project-detail-modal');
+    gate.resolve(); await open;
+    expect(document.getElementById('project-detail-modal').classList.contains('hidden')).toBe(true);
+    expect(document.querySelector('.so-row-queued')).toBeNull();
   });
 
   test('dialog project changed during the GET: the response for the old project is dropped', async () => {
@@ -574,6 +623,37 @@ describe('background refresh never changes visibility of the Projecten list', ()
     T.setApi(fake.api);
     await T.refreshProjectsModalIfOpen();
     expect(fake.calls).toEqual([]);
+    expect(modal().classList.contains('hidden')).toBe(true);
+  });
+
+  test('pending open followed by a newer refresh: the older open never overwrites it', async () => {
+    const T = boot();
+    const gate = deferred();
+    let n = 0;
+    const OLD = [{ id: 'old', label: 'OldList', status: 'open', done: 0, total: 1, busy: 0 }];
+    T.setApi(async () => {
+      const i = n++;
+      if (i === 0) return LIST;                                 // first open
+      if (i === 1) { await gate.promise; return OLD; }          // second open (slow, stale)
+      return LIST;                                              // refresh (newer counters)
+    });
+    await T.openProjectsModal();
+    const open = T.openProjectsModal();
+    await T.refreshProjectsModalIfOpen();                       // newer data paints first
+    gate.resolve(); await open;
+    expect(document.getElementById('projects-body').textContent).toContain('Kerst');
+    expect(document.getElementById('projects-body').textContent).not.toContain('OldList');
+  });
+
+  test('dismissing the list while an open is pending: the response keeps it hidden', async () => {
+    const T = boot();
+    const gate = deferred();
+    let n = 0;
+    T.setApi(async () => { if (n++ === 0) return LIST; await gate.promise; return LIST; });
+    await T.openProjectsModal();
+    const open = T.openProjectsModal();
+    closeViaX('projects-modal');
+    gate.resolve(); await open;
     expect(modal().classList.contains('hidden')).toBe(true);
   });
 

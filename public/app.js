@@ -3274,10 +3274,12 @@ let _reshoveResolve = null;
 let _reshoveQueue = Promise.resolve();
 function confirmReshove() {
   const prompt = _reshoveQueue.then(() => new Promise((resolve) => {
-    _reshoveResolve = resolve;
     document.getElementById('reshove-modal').classList.remove('hidden');
+    _reshoveResolve = resolve; // published only once the modal setup has succeeded
   }));
-  _reshoveQueue = prompt; // never rejects: only closeReshoveModal settles it
+  // The tail must always settle: a setup failure rejects THIS caller's promise but
+  // must not poison every later prompt that chains on the queue.
+  _reshoveQueue = prompt.then(() => {}, () => {});
   return prompt;
 }
 function closeReshoveModal(confirmed) {
@@ -4312,6 +4314,10 @@ async function importData(file) {
 // =============================================================================
 function closeModal(id) {
   document.getElementById(id).classList.add('hidden');
+  // Every dismissal (X, Close, backdrop, programmatic) invalidates the modal's
+  // in-flight GETs, so a late response can neither repaint nor re-show it.
+  if (id === 'projects-modal') _plSeq++;
+  else if (id === 'project-detail-modal') _pdSeq++;
   if (id === 'settings-modal') clearNewApiToken();
 }
 
@@ -4684,15 +4690,15 @@ function projectCounterHtml(p) {
   return `${jobLine}${itemsLine}`;
 }
 
-// Session = one user-driven open of the Projecten list; gen = one background refresh
-// of it. An in-flight response is applied only while its session (and, for refreshes,
-// its generation) is still current, so a stale GET can't repaint or re-show the list.
-let _projectsSession = 0;
-let _projectsGen = 0;
+// One ordering token per modal: _plSeq is bumped by every open, refresh AND dismissal
+// (closeModal) of the Projecten list. A response is applied only if the token it
+// captured at request time is still current (and, for refreshes, the modal is still
+// visible), so a stale GET can neither repaint newer data nor re-show a dismissed list.
+let _plSeq = 0;
 async function openProjectsModal() {
-  const session = ++_projectsSession;
+  const seq = ++_plSeq;
   const list = await fetchProjects();
-  if (session !== _projectsSession) return; // a newer open superseded this one
+  if (seq !== _plSeq) return; // superseded by a newer open/refresh, or dismissed meanwhile
   renderProjectsList(list);
   document.getElementById('projects-modal').classList.remove('hidden');
 }
@@ -4725,10 +4731,9 @@ function renderProjectsList(list) {
 async function refreshProjectsModalIfOpen() {
   const modal = document.getElementById('projects-modal');
   if (!modal || modal.classList.contains('hidden')) return;
-  const session = _projectsSession;
-  const gen = ++_projectsGen;
+  const seq = ++_plSeq;
   const list = await fetchProjects();
-  if (session !== _projectsSession || gen !== _projectsGen || modal.classList.contains('hidden')) return;
+  if (seq !== _plSeq || modal.classList.contains('hidden')) return;
   renderProjectsList(list);
 }
 
@@ -4752,16 +4757,16 @@ function scheduleProjectViewsRefresh(delay = 300) {
   _projectViewsTimer = setTimeout(() => { _projectViewsTimer = null; refreshOpenProjectViews(); }, delay);
 }
 
-// Session = one user-driven open of the detail dialog; gen = one in-place refresh.
-// A response is applied only if it still belongs to the current dialog: same session,
-// same project, modal still open, and (refreshes) the latest request. Otherwise a slow
-// GET for project A could repaint project B's dialog or resurrect a stale Queued row.
-let _pdSession = 0;
-let _pdGen = 0;
+// One ordering token for the detail dialog: _pdSeq is bumped by every open, refresh
+// AND dismissal (closeModal). A response is applied only if its captured token is still
+// current, the project id matches, and (refreshes) the dialog is still visible. So a
+// slow GET can neither repaint another project, resurrect a stale Queued row over a
+// newer refresh, nor re-show a dismissed dialog.
+let _pdSeq = 0;
 async function openProjectDetail(projectId) {
-  const session = ++_pdSession; // invalidates refreshes still in flight for the previous dialog
+  const seq = ++_pdSeq;
   const data = await api('GET', `/api/projects/${encodeURIComponent(projectId)}`);
-  if (!data || session !== _pdSession) return; // a newer open superseded this one
+  if (!data || seq !== _pdSeq || data.project.id !== projectId) return;
   pdProjectId = data.project.id;
   // Reuse the same expand-default as the status overview.
   pdCollapsed = new Set(SO_STATUS_ORDER.filter(s => !SO_EXPAND_DEFAULT.includes(s)));
@@ -4799,12 +4804,11 @@ function renderProjectDetail(data) {
 async function refreshProjectDetailIfOpen() {
   const modal = document.getElementById('project-detail-modal');
   if (!modal || modal.classList.contains('hidden') || pdProjectId === null) return;
-  const session = _pdSession;
   const projectId = pdProjectId;
-  const gen = ++_pdGen;
+  const seq = ++_pdSeq;
   const data = await api('GET', `/api/projects/${encodeURIComponent(projectId)}`);
-  if (!data || session !== _pdSession || gen !== _pdGen
-      || pdProjectId !== projectId || modal.classList.contains('hidden')) return;
+  if (!data || seq !== _pdSeq || pdProjectId !== projectId
+      || data.project.id !== projectId || modal.classList.contains('hidden')) return;
   renderProjectDetail(data);
 }
 
