@@ -102,6 +102,16 @@ module.exports = {
   },
 
   /**
+   * Live status object for a printer DB row, or null when the printer has no
+   * live connection / no data yet.
+   */
+  getStatusForPrinter(printer) {
+    const brand = registry.find(b => b.id === printer.brand);
+    const key = brand ? brand.getPrinterKey(printer) : null;
+    return key ? (brand.getStatus(key) ?? null) : null;
+  },
+
+  /**
    * Subscribe a printer to its brand's live updates.
    * Call after adding or updating a printer.
    */

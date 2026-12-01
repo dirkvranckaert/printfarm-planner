@@ -182,6 +182,9 @@ function printerDetailHtml(s, printer) {
     if (linkedJob) {
       const label = linkedJob.orderNr ? `#${linkedJob.orderNr} — ${linkedJob.name}` : linkedJob.name;
       html += `<div class="spopup-linked-job" data-job-id="${linkedJob.id}" title="Go to job">🔗 ${escHtml(label)}</div>`;
+    } else if (s.stage === 'RUNNING' && s.remaining > 0) {
+      // Printing with NO linked job: offer to create one from the live print.
+      html += `<button type="button" class="btn btn-primary btn-sm spopup-create-job" data-printer-id="${printer.id}" title="Create a job from this ongoing print and link it to the printer">＋ Create job from this print</button>`;
     }
   }
 
@@ -4834,6 +4837,53 @@ async function closeCurrentProject() {
   openProjectsModal();
 }
 
+// "Create job from this print": prefill comes from the server (derived from the
+// printer's live status); the user may adjust name / project / items / plate.
+async function openOngoingJobModal(printerId) {
+  const printer = printers.find(p => p.id === printerId);
+  let pre;
+  try {
+    pre = await api('GET', `/api/printers/${printerId}/ongoing-print`);
+  } catch (e) { alert(apiErrMsg(e)); return; }
+  if (!pre) return;
+  document.getElementById('printer-status-panel')?.classList.add('hidden');
+  document.getElementById('ongoing-job-printer').textContent = printer ? printer.name : '';
+  document.getElementById('ongoing-job-name').value = pre.name || '';
+  document.getElementById('ongoing-job-plate').value = pre.plate_name || '';
+  document.getElementById('ongoing-job-items').value = '';
+  document.getElementById('ongoing-job-project').value = '';
+  const fmt = iso => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  document.getElementById('ongoing-job-summary').textContent =
+    `Started ~${fmt(pre.start)} (${pre.elapsedMins} min ago) · ends ~${fmt(pre.end)} · ${pre.durationMins} min total`;
+  const m = document.getElementById('ongoing-job-modal');
+  m.dataset.printerId = String(printerId);
+  m.classList.remove('hidden');
+}
+
+async function confirmOngoingJob() {
+  const m = document.getElementById('ongoing-job-modal');
+  const printerId = parseInt(m.dataset.printerId);
+  if (!printerId) return;
+  const btn = document.getElementById('btn-ongoing-job-create');
+  btn.disabled = true;
+  try {
+    await api('POST', `/api/printers/${printerId}/ongoing-print/job`, {
+      name: document.getElementById('ongoing-job-name').value,
+      plate_name: document.getElementById('ongoing-job-plate').value,
+      items: document.getElementById('ongoing-job-items').value,
+      project: document.getElementById('ongoing-job-project').value,
+    });
+    closeModal('ongoing-job-modal');
+    await loadProjectSuggestions();
+    await renderCalendar();
+    renderTopbarStatus();
+  } catch (e) {
+    alert(apiErrMsg(e));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 // Context-menu "Assign to project": picker of EXISTING projects only.
 async function openAssignProject(jobId) {
   const list = await fetchProjects();
@@ -5059,6 +5109,12 @@ function setupListeners() {
       goToJob(parseInt(el.dataset.jobId));
     }
   });
+  // "Create job from this print" button in the printer popup / status panel
+  document.addEventListener('click', e => {
+    const btn = e.target.closest('.spopup-create-job[data-printer-id]');
+    if (btn) openOngoingJobModal(parseInt(btn.dataset.printerId));
+  });
+  document.getElementById('btn-ongoing-job-create').addEventListener('click', confirmOngoingJob);
   document.addEventListener('click',       () => { hideCtxMenu(); hideQueueCtxMenu(); });
   document.addEventListener('contextmenu', e => {
     // Hide if right-clicking outside a job element

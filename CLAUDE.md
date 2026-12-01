@@ -33,6 +33,7 @@ Dirk (primary), potentially other Printseed users. Accessed via browser (PWA-cap
 | `shared-auth.js` | Validate cross-app JWT tokens (Printseed SSO pattern) |
 | `push.js` | Web push subscription CRUD + notification dispatch |
 | `awaiting-printer.js` | Pre-link job to idle/preparing printer ("Link when printer starts"): `STATUS`, `WINDOW_MS`, `isWithinStartWindow`, `assignPending` |
+| `ongoing-print.js` | "Create job from ongoing print": derives prefill (start = now − elapsed from `mc_percent`/`mc_remaining_time`, duration, plate from `gcode_file`) from a printer's live status and inserts a `Printing` job linked to it (409 if the printer already has a linked job, 422 if not printing / remaining <= 0). Routes `GET /api/printers/:id/ongoing-print`, `POST /api/printers/:id/ongoing-print/job`; UI = button in the printer status popup/panel |
 | `link-transition.js` | Single source of truth for printer-link lifecycle: `LINK_ACTIVE_STATUSES`, `eligibleToStart`, `eligibleToPause`, `applyRunningTransition`, `applyPauseTransition`. Imported by `server.js`, `db.js` AND the tests |
 
 ## Key decisions
