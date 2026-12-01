@@ -116,6 +116,33 @@ function parseAms(p) {
   return slots.length ? slots : null;
 }
 
+// Run-boundary model for the ongoing-print feature (see parseMessage).
+const TERMINAL_STAGES = new Set(['FINISH', 'FAILED', 'IDLE']);
+const ACTIVE_STAGES = new Set(['PREPARE', 'RUNNING']);
+// THE list of run-scoped cache fields: everything the ongoing-print prefill
+// reads that describes ONE print run. All are dropped at every run boundary
+// (the boundary frame's own fields are applied afterwards). Everything else in
+// the cache is printer-scoped (stage, temperatures, AMS slots, updated_at) or
+// boundary bookkeeping (run_gen, last_stable_task_id, pending_boundary, carry_task_id); a frame test
+// pins that every field ongoing-print.js reads is in one of the groups.
+const RUN_SCOPED_FIELDS = [
+  'task_id', 'subtask_id',      // identity
+  'job_name', 'gcode_file',     // display metadata (name + plate derive from these)
+  'remaining', 'remaining_at',  // ETA + its stamp
+  'progress',
+];
+// Split of the list above. Timing is what a boundary frame's split follow-ups
+// legitimately deliver (ETA, progress); the rest is metadata, which a stale-id
+// frame can carry over from the previous run (see carry in parseMessage).
+const RUN_TIMING_FIELDS = ['remaining', 'remaining_at', 'progress'];
+const RUN_METADATA_FIELDS = RUN_SCOPED_FIELDS.filter(f => !RUN_TIMING_FIELDS.includes(f));
+// A usable id is non-blank and not all zeros (0 = print not started via cloud).
+function stableTaskId(v) {
+  if (v === undefined || v === null) return null;
+  const s = String(v).trim();
+  return s && !/^0+$/.test(s) ? s : null;
+}
+
 function parseMessage(serial, payload) {
   try {
     const msg = JSON.parse(payload.toString());
@@ -129,7 +156,85 @@ function parseMessage(serial, payload) {
 
     // Merge incremental fields into existing entry (Bambu sends partial updates)
     const prev = statusMap[serial] || {};
-    const next = { ...prev, updated_at: new Date().toISOString() };
+    const now = new Date().toISOString();
+    const next = { ...prev, updated_at: now };
+
+    // Run boundary (ongoing-print identity + timing, see ongoing-print.js).
+    // A new run starts only when
+    // TRANSITION TABLE. Bookkeeping per printer (cache fields):
+    //   L = last_stable_task_id   P = pending_boundary (latch)
+    //   C = carry_task_id (stale-id allowance)   G = run_gen   stage
+    // Per frame, in this order (T = stable id in the frame, null if absent /
+    // 0 / blank; "entering terminal" = frame stage FINISH|FAILED|IDLE while the
+    // cached stage is not terminal):
+    //  1. entering terminal         -> P = true, C = null
+    //  2. id boundary  = T != null && L != null && T != L && C == null
+    //  3. stage bound. = P && frame stage in {PREPARE, RUNNING}
+    //  4. boundary (2 or 3)         -> G += 1, drop RUN_SCOPED_FIELDS, L = null,
+    //                                  P = false;  C = (3 && T == old L) ? T : null
+    //  5. else T != null            -> C = null   (allowance spent by any stable id);
+    //                                  if C was set and T != C: drop RUN_METADATA_FIELDS
+    //  6. T != null                 -> L = T
+    // state                       frame                         effect
+    // --------------------------  ----------------------------  -----------------------
+    // any                         terminal stage (from non-term) P=1 C=0; no bump, UNLESS the same frame
+    //                                                            carries a different stable id (rule 2:
+    //                                                            G += 1, P = 0, run fields dropped)
+    // P=1, any stage incl. PAUSE  PAUSE / stage-less / temps     latch survives, no bump
+    // P=1                         PREPARE|RUNNING (T any)        BOUNDARY, P=0; C=T if T==old L
+    // P=1                         T != L (even while PAUSE)      BOUNDARY, P=0 (no 2nd reset)
+    // P=0                         PAUSE <-> RUNNING / PREPARE    nothing
+    // C set                       T == C (first stable)          adopt T, C=0, NO bump, metadata kept
+    // C set                       T != C (first stable)          adopt T, C=0, NO bump, drop provisional
+    //                                                            metadata (RUN_METADATA_FIELDS), keep timing
+    // C set                       invalid id (0 / blank)         nothing (C stays)
+    // C=0, L set                  T != L                         BOUNDARY
+    // L null                      T                              adopt, no bump
+    // provisional = (C != null) after the frame: ongoing-print.js refuses to
+    // create a job (GET/POST 422, button hidden) until a stable id resolves C.
+    // Why C: the PREPARE frame after a finished print still repeats the previous
+    // run's task_id; the real id of the new run follows in a later frame. That
+    // later id (same or different) must not be a second boundary, so the new
+    // run's ETA/progress survive. Spent by the first stable id after the boundary.
+    // Why P: a terminal stage must stay "owed" across PAUSE / stage-less frames
+    // until the run actually starts (FINISH -> PAUSE -> RUNNING).
+    // PAUSE <-> RUNNING and a late subtask_id are never boundaries. Each
+    // boundary bumps the monotonic run_gen (part of the POST token), drops
+    // every RUN_SCOPED_FIELDS value; this frame's own fields apply below.
+    const newTask = stableTaskId(p.task_id);
+    const lastStable = prev.last_stable_task_id ?? null;
+    const enteringTerminal = TERMINAL_STAGES.has(p.gcode_state) && !TERMINAL_STAGES.has(prev.stage);
+    let pending = !!prev.pending_boundary || enteringTerminal;
+    let carry = enteringTerminal ? null : (prev.carry_task_id ?? null);
+    const idBoundary = newTask !== null && lastStable !== null && newTask !== lastStable && carry === null;
+    const stageBoundary = pending && ACTIVE_STAGES.has(p.gcode_state);
+    const newRun = idBoundary || stageBoundary;
+    next.run_gen = prev.run_gen || 0;
+    if (newRun) {
+      for (const k of RUN_SCOPED_FIELDS) delete next[k];
+      delete next.last_stable_task_id;   // re-adopted below from this frame, if stable
+      next.run_gen += 1;
+      pending = false;
+      carry = (stageBoundary && newTask !== null && newTask === lastStable) ? newTask : null;
+    } else if (newTask !== null) {
+      // Allowance spent. Metadata applied while it was pending is provisional
+      // (the stale-id frame carries the previous run's name/file): a DIFFERENT
+      // id drops it (this frame's own metadata applies below); the SAME id
+      // (same file restarted) keeps it. Timing is never dropped here.
+      if (carry !== null && newTask !== carry) for (const k of RUN_METADATA_FIELDS) delete next[k];
+      carry = null;
+    }
+    next.pending_boundary = pending;
+    next.carry_task_id = carry;
+    // Fail closed: while the allowance is pending, the cached id + metadata may
+    // be the previous run's. ongoing-print.js treats provisional as not eligible.
+    next.provisional = carry !== null;
+    if (newTask !== null) next.last_stable_task_id = newTask;
+    // Stamp for the ETA only: updated_at is refreshed by every frame
+    // (temperatures, AMS, ...), so it cannot tell whether the ETA is current.
+    // Progress has no stamp: it must merely have been received since the run
+    // boundary (cleared above); a stale percent is off by at most ~1%.
+    if (p.mc_remaining_time !== undefined) next.remaining_at = now;
 
     if (p.gcode_state              !== undefined) next.stage          = p.gcode_state;
     if (p.mc_percent               !== undefined) next.progress       = p.mc_percent;
@@ -139,6 +244,9 @@ function parseMessage(serial, payload) {
     if (p.bed_temper               !== undefined) next.bed_temp       = p.bed_temper;
     if (p.bed_target_temper        !== undefined) next.bed_target     = p.bed_target_temper;
     if (p.subtask_name             !== undefined) next.job_name       = p.subtask_name;
+    if (p.gcode_file               !== undefined) next.gcode_file     = p.gcode_file;
+    if (p.task_id                  !== undefined) next.task_id        = p.task_id;
+    if (p.subtask_id               !== undefined) next.subtask_id     = p.subtask_id;
 
     // Multi-color / AMS info — only update when the field is present
     if (p.ams !== undefined || p.vt_tray !== undefined) {
@@ -297,4 +405,4 @@ function onUpdate(cb) {
   updateCallbacks.push(cb);
 }
 
-module.exports = { connect, disconnect, reinit, subscribeSerial, isConnected, getStatus, getAllStatuses, onUpdate, _parseMessage: parseMessage };
+module.exports = { connect, disconnect, reinit, subscribeSerial, isConnected, getStatus, getAllStatuses, onUpdate, _parseMessage: parseMessage, RUN_SCOPED_FIELDS };

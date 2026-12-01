@@ -10,6 +10,7 @@ const pause  = require('./pause');
 const projects = require('./projects');
 const awaitingPrinter = require('./awaiting-printer');
 const linkTransition = require('./link-transition');
+const ongoingPrint = require('./ongoing-print');
 const itemsMigration = require('./itemsMigration');
 const { parse3mf, detectSlicer } = require('./parse3mf');
 const dlToken = require('./dl-token');
@@ -236,7 +237,7 @@ function tryRealign(printer, job, remainingMins, { snapStart = false } = {}) {
 // Broadcast every live-status update to SSE clients.
 // brandKey is namespaced: "bambulab:01P00A123456789"
 brands.onUpdate((brandKey, status) => {
-  const data = `data: ${JSON.stringify({ [brandKey]: status })}\n\n`;
+  const data = `data: ${JSON.stringify({ [brandKey]: ongoingPrint.withEligibility(status, new Date()) })}\n\n`;
   sseClients.forEach(res => res.write(data));
 
   const serial = brandKey.includes(':') ? brandKey.split(':')[1] : null;
@@ -427,7 +428,8 @@ app.get('/api/printers/status/stream', (req, res) => {
   res.flushHeaders();
 
   // Send current snapshot immediately (keys are "brand:printerKey")
-  const snapshot = brands.getAllStatuses();
+  const snapshot = Object.fromEntries(Object.entries(brands.getAllStatuses())
+    .map(([k, s]) => [k, ongoingPrint.withEligibility(s, new Date())]));
   if (Object.keys(snapshot).length > 0) {
     res.write(`data: ${JSON.stringify(snapshot)}\n\n`);
   }
@@ -762,6 +764,61 @@ app.post('/api/jobs', (req, res) => {
   applyProjectToJob(result.lastInsertRowid, req.body.project);
   const projectId = db.prepare('SELECT project_id FROM jobs WHERE id=?').get(result.lastInsertRowid)?.project_id ?? null;
   res.status(201).json({ id: result.lastInsertRowid, ...req.body, start: normStart, end: normEnd, queued: isQueued, cool_down_mins: coolDownMins, warm_up_mins: warmUpMins, project_id: projectId });
+});
+// "Create job from ongoing print": printer is printing (live status) but has no
+// linked job. GET = prefill preview; POST = create the Printing job linked to
+// the printer. Times are always derived server-side from the live status.
+function ongoingPrintContext(req) {
+  const printer = db.prepare('SELECT * FROM printers WHERE id=?').get(req.params.id);
+  if (!printer) return { error: { code: 404, error: 'Printer not found' } };
+  const r = ongoingPrint.check({ db, printer, status: brands.getStatusForPrinter(printer), now: new Date() });
+  return r.ok ? { printer, prefill: r.prefill } : { error: r };
+}
+app.get('/api/printers/:id/ongoing-print', (req, res) => {
+  const ctx = ongoingPrintContext(req);
+  if (ctx.error) return res.status(ctx.error.code).json({ error: ctx.error.error });
+  res.json(ctx.prefill);
+});
+// Strict body validation for the ongoing-print overrides (bad type -> 400, never
+// a 500 from the SQLite binder or a silently coerced value).
+function parseOngoingBody(b) {
+  for (const f of ['name', 'plate_name', 'customerName', 'orderNr', 'project', 'printRunId']) {
+    if (b[f] !== undefined && b[f] !== null && typeof b[f] !== 'string') return { error: `${f} must be a string` };
+  }
+  let items = null;
+  // Blank (empty / whitespace-only) string = not provided, like null.
+  const rawItems = typeof b.items === 'string' ? b.items.trim() : b.items;
+  if (rawItems !== undefined && rawItems !== null && rawItems !== '') {
+    const n = typeof rawItems === 'number' ? rawItems : (typeof rawItems === 'string' ? Number(rawItems) : NaN);
+    if (!Number.isInteger(n) || n < 0) return { error: 'items must be a non-negative integer' };
+    items = n;
+  }
+  return { items };
+}
+app.post('/api/printers/:id/ongoing-print/job', (req, res) => {
+  const body = req.body || {};
+  const parsed = parseOngoingBody(body);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  const ctx = ongoingPrintContext(req);
+  if (ctx.error) return res.status(ctx.error.code).json({ error: ctx.error.error });
+  const { printer, prefill } = ctx;
+  if (body.printRunId !== prefill.printRunId) {
+    return res.status(409).json({ error: 'The print on this printer changed. Reopen the dialog.' });
+  }
+  const name = (typeof body.name === 'string' && body.name.trim()) || prefill.name || `Ongoing print on ${printer.name}`;
+  const plate_name = typeof body.plate_name === 'string' ? (body.plate_name.trim() || null) : undefined;
+  const result = ongoingPrint.createJob({
+    db, printer, prefill,
+    fields: { name, customerName: body.customerName || null, orderNr: body.orderNr || null, plate_name },
+    coolDownMins: resolveJobCoolDown(null, printer.id),
+    warmUpMins: resolveJobWarmUp(null, printer.id),
+    items: parsed.items,
+  });
+  if (!result.ok) return res.status(result.code).json({ error: result.error });
+  applyProjectToJob(result.id, body.project);
+  broadcastJobsUpdated();
+  const job = db.prepare('SELECT * FROM jobs WHERE id=?').get(result.id);
+  res.status(201).json(job);
 });
 app.put('/api/jobs/:id', rejectIfSplitPending, (req, res) => {
   const { name, customerName, orderNr, status, colors, printFile, remarks, queued, durationMins, bedType } = req.body;
