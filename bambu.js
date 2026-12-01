@@ -116,6 +116,17 @@ function parseAms(p) {
   return slots.length ? slots : null;
 }
 
+// Run-boundary model for the ongoing-print feature (see parseMessage).
+const TERMINAL_STAGES = new Set(['FINISH', 'FAILED', 'IDLE']);
+const ACTIVE_STAGES = new Set(['PREPARE', 'RUNNING']);
+const RUN_SCOPED_FIELDS = ['task_id', 'subtask_id', 'remaining', 'remaining_at', 'progress'];
+// A usable id is non-blank and not all zeros (0 = print not started via cloud).
+function stableTaskId(v) {
+  if (v === undefined || v === null) return null;
+  const s = String(v).trim();
+  return s && !/^0+$/.test(s) ? s : null;
+}
+
 function parseMessage(serial, payload) {
   try {
     const msg = JSON.parse(payload.toString());
@@ -131,10 +142,24 @@ function parseMessage(serial, payload) {
     const prev = statusMap[serial] || {};
     const now = new Date().toISOString();
     const next = { ...prev, updated_at: now };
-    // Separate stamp for the inputs that size an ongoing-print job. updated_at
-    // is refreshed by every frame (temperatures, AMS, ...), so it cannot tell
-    // whether the ETA/progress are current.
-    if (p.mc_remaining_time !== undefined || p.mc_percent !== undefined) next.timing_at = now;
+
+    // Run boundary (ongoing-print identity + timing, see ongoing-print.js).
+    // A new run starts only when (a) a stable task_id differs from the cached
+    // stable one, or (b) the printer leaves a terminal stage (FINISH / FAILED /
+    // IDLE) for an active one. PAUSE <-> RUNNING is never a boundary. At a
+    // boundary every run-scoped cached value (ids, ETA, progress, ETA stamp)
+    // is dropped; this frame's own fields are applied right below.
+    const newTask = stableTaskId(p.task_id);
+    const oldTask = stableTaskId(prev.task_id);
+    const newRun =
+      (newTask !== null && oldTask !== null && newTask !== oldTask) ||
+      (TERMINAL_STAGES.has(prev.stage) && ACTIVE_STAGES.has(p.gcode_state));
+    if (newRun) for (const k of RUN_SCOPED_FIELDS) delete next[k];
+    // Stamp for the ETA only: updated_at is refreshed by every frame
+    // (temperatures, AMS, ...), so it cannot tell whether the ETA is current.
+    // Progress has no stamp: it must merely have been received since the run
+    // boundary (cleared above); a stale percent is off by at most ~1%.
+    if (p.mc_remaining_time !== undefined) next.remaining_at = now;
 
     if (p.gcode_state              !== undefined) next.stage          = p.gcode_state;
     if (p.mc_percent               !== undefined) next.progress       = p.mc_percent;
@@ -147,13 +172,6 @@ function parseMessage(serial, payload) {
     if (p.gcode_file               !== undefined) next.gcode_file     = p.gcode_file;
     if (p.task_id                  !== undefined) next.task_id        = p.task_id;
     if (p.subtask_id               !== undefined) next.subtask_id     = p.subtask_id;
-    // A new run starts: the task/subtask ids kept from the previous run are
-    // cached values, not this run's identity. Drop them until the printer
-    // reports them again (ongoing-print refuses runs without an identity).
-    if (p.gcode_state === 'RUNNING' && prev.stage && prev.stage !== 'RUNNING') {
-      if (p.task_id === undefined) delete next.task_id;
-      if (p.subtask_id === undefined) delete next.subtask_id;
-    }
 
     // Multi-color / AMS info — only update when the field is present
     if (p.ams !== undefined || p.vt_tray !== undefined) {

@@ -13,7 +13,7 @@ const linkTransition = require('../link-transition');
 const NOW = new Date('2026-12-01T10:00:00.000Z');
 // Fresh telemetry by default (updated_at = NOW); tests override it explicitly.
 // Fresh timing + a stable run id by default; tests override explicitly.
-const derive = (s, now = NOW) => ongoing.derivePrefill(s && { updated_at: NOW.toISOString(), timing_at: NOW.toISOString(), task_id: '100', ...s }, now);
+const derive = (s, now = NOW) => ongoing.derivePrefill(s && { progress: 0, updated_at: NOW.toISOString(), remaining_at: NOW.toISOString(), task_id: '100', ...s }, now);
 
 describe('ongoing-print.derivePrefill', () => {
   test('RUNNING at 25% with 90 min left → elapsed 30, duration 120', () => {
@@ -34,10 +34,10 @@ describe('ongoing-print.derivePrefill', () => {
     expect(r.prefill.durationMins).toBe(60);
   });
 
-  test('missing progress is treated as 0', () => {
-    const r = derive({ stage: 'RUNNING', remaining: 45 }, NOW);
-    expect(r.ok).toBe(true);
-    expect(r.prefill.elapsedMins).toBe(0);
+  test.each([undefined, null, 'x'])('progress not reported for this run (%p) → 422, never assumed 0', (progress) => {
+    const r = derive({ stage: 'RUNNING', remaining: 45, progress }, NOW);
+    expect(r.ok).toBe(false);
+    expect(r.code).toBe(422);
   });
 
   test('remaining <= 0 (print just started, ETA not populated) is not usable', () => {
@@ -58,10 +58,10 @@ describe('ongoing-print.derivePrefill', () => {
     const base = { stage: 'RUNNING', progress: 50, remaining: 60 };
     const old = new Date(NOW.getTime() - ongoing.MAX_STATUS_AGE_MS - 1000).toISOString();
     const edge = new Date(NOW.getTime() - ongoing.MAX_STATUS_AGE_MS).toISOString();
-    expect(derive({ ...base, timing_at: old }).code).toBe(422);
-    expect(derive({ ...base, timing_at: edge }).ok).toBe(true);
-    for (const timing_at of [undefined, null, 'garbage']) {
-      const r = ongoing.derivePrefill({ ...base, task_id: '1', updated_at: NOW.toISOString(), timing_at }, NOW);
+    expect(derive({ ...base, remaining_at: old }).code).toBe(422);
+    expect(derive({ ...base, remaining_at: edge }).ok).toBe(true);
+    for (const remaining_at of [undefined, null, 'garbage']) {
+      const r = ongoing.derivePrefill({ ...base, task_id: '1', updated_at: NOW.toISOString(), remaining_at }, NOW);
       expect(r.ok).toBe(false);
       expect(r.code).toBe(422);
     }
@@ -84,12 +84,13 @@ describe('ongoing-print.derivePrefill', () => {
     expect(() => derive({ stage: 'RUNNING', progress: 99.999999999, remaining: 40000 })).not.toThrow();
   });
 
-  test('printRunId comes from the printer run ids only (task_id / subtask_id)', () => {
+  test('printRunId is the printer task_id only; subtask_id never changes it', () => {
     const base = { stage: 'RUNNING', remaining: 10 };
     const a = derive({ ...base, task_id: '1' }).prefill.printRunId;
     const b = derive({ ...base, task_id: '2' }).prefill.printRunId;
     const c = derive({ ...base, task_id: '1', subtask_id: '5' }).prefill.printRunId;
-    expect(new Set([a, b, c]).size).toBe(3);
+    expect(a).not.toBe(b);
+    expect(c).toBe(a);
   });
 
   test('name / plate / file are display only: they never change the identity', () => {
@@ -104,16 +105,16 @@ describe('ongoing-print.derivePrefill', () => {
     expect(r.ok).toBe(false);
     expect(r.code).toBe(422);
     expect(ongoing.printRunId({ task_id, job_name: 'Same' })).toBeNull();
-    expect(ongoing.canCreateJob({ stage: 'RUNNING', remaining: 10, timing_at: NOW.toISOString(), task_id }, NOW)).toBe(false);
+    expect(ongoing.canCreateJob({ stage: 'RUNNING', remaining: 10, remaining_at: NOW.toISOString(), task_id }, NOW)).toBe(false);
   });
 
-  test('zero subtask_id is ignored, real one is part of the identity', () => {
+  test('subtask_id (zero or real) is not part of the identity', () => {
     expect(ongoing.printRunId({ task_id: '4', subtask_id: '0' })).toBe('task:4');
-    expect(ongoing.printRunId({ task_id: '4', subtask_id: '9' })).toBe('task:4|sub:9');
+    expect(ongoing.printRunId({ task_id: '4', subtask_id: '9' })).toBe('task:4');
   });
 
   test('canCreateJob / withEligibility are decided server-side from fresh timing + identity', () => {
-    const s = { stage: 'RUNNING', progress: 10, remaining: 50, task_id: '9', timing_at: NOW.toISOString(), updated_at: NOW.toISOString() };
+    const s = { stage: 'RUNNING', progress: 10, remaining: 50, task_id: '9', remaining_at: NOW.toISOString(), updated_at: NOW.toISOString() };
     expect(ongoing.canCreateJob(s, NOW)).toBe(true);
     expect(ongoing.withEligibility(s, NOW).canCreateJob).toBe(true);
     const later = new Date(NOW.getTime() + ongoing.MAX_STATUS_AGE_MS + 1000);
@@ -124,7 +125,7 @@ describe('ongoing-print.derivePrefill', () => {
   test('freshness follows timing inputs, not the cache-wide updated_at', () => {
     const old = new Date(NOW.getTime() - ongoing.MAX_STATUS_AGE_MS - 5000).toISOString();
     // a temperature-only frame refreshed updated_at but the ETA is old
-    const r = ongoing.derivePrefill({ stage: 'RUNNING', progress: 50, remaining: 30, task_id: '3', timing_at: old, updated_at: NOW.toISOString() }, NOW);
+    const r = ongoing.derivePrefill({ stage: 'RUNNING', progress: 50, remaining: 30, task_id: '3', remaining_at: old, updated_at: NOW.toISOString() }, NOW);
     expect(r.ok).toBe(false);
     expect(r.code).toBe(422);
   });
@@ -154,37 +155,24 @@ describe('bambu.js ingest of gcode_file', () => {
     expect(got.task_id).toBe('77');
   });
 
-  test('timing_at moves only with mc_remaining_time / mc_percent, not temperature-only frames', async () => {
+  test('remaining_at moves only with mc_remaining_time, not temperature / progress-only frames', async () => {
     const bambu = require('../bambu.js');
     let got;
     bambu.onUpdate((s, st) => { if (s === 'SER-TIMING') got = st; });
     bambu._parseMessage('SER-TIMING', Buffer.from(JSON.stringify({ print: { gcode_state: 'RUNNING', mc_remaining_time: 10, mc_percent: 5 } })));
-    const t0 = got.timing_at;
+    const t0 = got.remaining_at;
     expect(t0).toBeTruthy();
     await new Promise(r => setTimeout(r, 5));
     bambu._parseMessage('SER-TIMING', Buffer.from(JSON.stringify({ print: { nozzle_temper: 200 } })));
-    expect(got.timing_at).toBe(t0);
+    expect(got.remaining_at).toBe(t0);
     expect(got.updated_at).not.toBe(t0);
     await new Promise(r => setTimeout(r, 5));
     bambu._parseMessage('SER-TIMING', Buffer.from(JSON.stringify({ print: { mc_percent: 6 } })));
-    expect(got.timing_at).not.toBe(t0);
+    expect(got.remaining_at).toBe(t0);
+    bambu._parseMessage('SER-TIMING', Buffer.from(JSON.stringify({ print: { mc_remaining_time: 9 } })));
+    expect(got.remaining_at).not.toBe(t0);
   });
-
-  test('a new run does not inherit the previous run task_id (cached identity dropped)', () => {
-    const bambu = require('../bambu.js');
-    let got;
-    bambu.onUpdate((s, st) => { if (s === 'SER-RUNS') got = st; });
-    const send = print => bambu._parseMessage('SER-RUNS', Buffer.from(JSON.stringify({ print })));
-    send({ gcode_state: 'RUNNING', mc_remaining_time: 10, task_id: '10', subtask_id: '11' });
-    expect(ongoing.printRunId(got)).toBe('task:10|sub:11');
-    send({ gcode_state: 'FINISH' });
-    send({ gcode_state: 'RUNNING', mc_remaining_time: 20 });          // local print: no ids reported
-    expect(ongoing.printRunId(got)).toBeNull();
-    send({ task_id: '12' });                                          // ids arrive later
-    expect(ongoing.printRunId(got)).toBe('task:12');
-    send({ gcode_state: 'RUNNING', task_id: '13' });                  // same-state frame keeps ids
-    expect(ongoing.printRunId(got)).toBe('task:13');
-  });
+  // Run identity / timing across partial frames: tests/ongoing-print-frames.test.js
 });
 
 describe('ongoing-print routes', () => {
@@ -192,7 +180,7 @@ describe('ongoing-print routes', () => {
   const cookie = `pf_session=${TOKEN}`;
   let server, app, appDb, brands, printerId, liveStatus;
 
-  const running = (over = {}) => ({ stage: 'RUNNING', progress: 50, remaining: 60, job_name: 'Vase', gcode_file: '/data/Metadata/plate_2.gcode', task_id: '42', updated_at: new Date().toISOString(), timing_at: new Date().toISOString(), ...over });
+  const running = (over = {}) => ({ stage: 'RUNNING', progress: 50, remaining: 60, job_name: 'Vase', gcode_file: '/data/Metadata/plate_2.gcode', task_id: '42', updated_at: new Date().toISOString(), remaining_at: new Date().toISOString(), ...over });
   const mkPrinter = (over = {}) => appDb.prepare(
     'INSERT INTO printers (name, color, brand, bambu_serial, warm_up_mins, cool_down_mins) VALUES (?,?,?,?,?,?)'
   ).run(over.name || 'P1', '#f00', 'bambulab', over.serial || 'SER1', over.warm ?? 7, over.cool ?? 11).lastInsertRowid;
@@ -242,7 +230,7 @@ describe('ongoing-print routes', () => {
   });
 
   test('stale telemetry: GET and POST → 422, nothing created', async () => {
-    liveStatus = running({ timing_at: new Date(Date.now() - ongoing.MAX_STATUS_AGE_MS - 5000).toISOString() });
+    liveStatus = running({ remaining_at: new Date(Date.now() - ongoing.MAX_STATUS_AGE_MS - 5000).toISOString() });
     expect((await get()).status).toBe(422);
     expect((await post({})).status).toBe(422);
     expect(jobCount()).toBe(0);
@@ -448,7 +436,7 @@ describe('client wiring (public/app.js)', () => {
     expect(out).not.toContain('spopup-create-job');
   });
   test.each(['IDLE', 'FINISH', 'PAUSE', 'FAILED'])('button hidden when %s', (stage) => {
-    const out = detailHtml({ stage, progress: 20, remaining: 40, canCreateJob: ongoing.canCreateJob({ stage, progress: 20, remaining: 40, task_id: '1', timing_at: new Date().toISOString() }, new Date()) }, null);
+    const out = detailHtml({ stage, progress: 20, remaining: 40, canCreateJob: ongoing.canCreateJob({ stage, progress: 20, remaining: 40, task_id: '1', remaining_at: new Date().toISOString() }, new Date()) }, null);
     expect(out).not.toContain('spopup-create-job');
   });
   test('button follows the server flag only, never the browser clock', () => {

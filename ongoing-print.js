@@ -16,8 +16,8 @@ const { trimPrevCoolDown } = require('./cooldown-trim');
 
 const STATUS = 'Printing';
 // Live telemetry older than this is not trusted: Bambu's cache keeps RUNNING +
-// the last ETA forever if MQTT stops delivering. Age is measured on `timing_at`
-// (bambu.js: stamped only when mc_remaining_time / mc_percent arrive), never on
+// the last ETA forever if MQTT stops delivering. Age is measured on `remaining_at`
+// (bambu.js: stamped only when mc_remaining_time arrives), never on
 // the cache-wide updated_at that every partial frame refreshes. The server
 // decides (canCreateJob); the browser clock is never compared.
 const MAX_STATUS_AGE_MS = 120_000;
@@ -50,7 +50,7 @@ function derivePrefill(status, now) {
   if (!status) return fail(422, 'No live status for this printer.');
   if (status.stage !== 'RUNNING') return fail(422, 'Printer is not printing.');
   const nowMs = now.getTime();
-  const timingMs = Date.parse(status.timing_at);
+  const timingMs = Date.parse(status.remaining_at);
   if (!Number.isFinite(timingMs) || Math.abs(nowMs - timingMs) > MAX_STATUS_AGE_MS) {
     return fail(422, 'Printer telemetry is stale. Wait for a fresh update from the printer.');
   }
@@ -62,12 +62,17 @@ function derivePrefill(status, now) {
   if (!Number.isFinite(remaining) || remaining <= 0 || remaining > MAX_REMAINING_MINS) {
     return fail(422, 'Printer has not reported a usable remaining time yet. Try again in a moment.');
   }
+  // bambu.js drops progress at every run boundary, so a missing value means it
+  // was not reported for THIS run yet: never size the block from an assumed 0.
   const pct = Number(status.progress);
-  if (Number.isFinite(pct) && pct >= 100) {
+  if (status.progress === undefined || status.progress === null || !Number.isFinite(pct)) {
+    return fail(422, 'Printer has not reported progress for this print yet. Try again in a moment.');
+  }
+  if (pct >= 100) {
     return fail(422, 'Printer reports 100% but still has time left. Try again in a moment.');
   }
   let elapsed = 0;
-  if (Number.isFinite(pct) && pct > 0) {
+  if (pct > 0) {
     elapsed = Math.round(remaining / (1 - pct / 100) - remaining);
   }
   const remainingMins = Math.round(remaining);
@@ -102,8 +107,9 @@ function stableId(v) {
 }
 
 /**
- * Identity of the print currently on the printer: the printer's own per-run
- * ids only (task_id, plus subtask_id when reported). File / job name / plate
+ * Identity of the print currently on the printer: the printer's own task_id
+ * only. subtask_id is optional and can arrive late for the same run, so it is
+ * never part of the token (it would flip the token mid-modal). File / job name / plate
  * are display data and never part of it (they arrive incrementally and repeat
  * across runs). null = identity cannot be established -> creation refused.
  * GET hands it out, POST must echo it, so a modal opened for print A can never
@@ -112,8 +118,7 @@ function stableId(v) {
 function printRunId(status) {
   const task = stableId(status && status.task_id);
   if (!task) return null;
-  const sub = stableId(status.subtask_id);
-  return sub ? `task:${task}|sub:${sub}` : `task:${task}`;
+  return `task:${task}`;
 }
 
 /** Server-side eligibility for the "create job" button (no browser clock). */
