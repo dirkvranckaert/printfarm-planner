@@ -54,6 +54,11 @@ function derivePrefill(status, now) {
   if (!Number.isFinite(timingMs) || Math.abs(nowMs - timingMs) > MAX_STATUS_AGE_MS) {
     return fail(422, 'Printer telemetry is stale. Wait for a fresh update from the printer.');
   }
+  // bambu.js: the cached id/name/plate may still be the previous run's (carry
+  // allowance pending). Not eligible until the printer reports its task id again.
+  if (status.provisional) {
+    return fail(422, 'Printer has not confirmed the new print yet. Try again in a moment.');
+  }
   const runId = printRunId(status);
   if (!runId) {
     return fail(422, 'Cannot identify this print run (no task id from the printer, e.g. started from the printer itself). Plan the job manually.');

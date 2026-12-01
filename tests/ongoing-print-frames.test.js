@@ -145,7 +145,8 @@ const CASES = [
   ['r4-1: same task_id FINISH -> RUNNING gets a NEW generation (old modal token dies)', [
     [0, full('7'), { ok: true, id: 'task:7', gen: 0 }],
     [5, { gcode_state: 'FINISH' }, { ok: false, id: 'task:7', gen: 0 }],
-    [5, full('7'), { ok: true, id: 'task:7', gen: 1 }],
+    [5, full('7'), { ok: false, id: 'task:7', gen: 1 }],       // same id may be the stale carry: pending
+    [5, { task_id: '7' }, { ok: true, id: 'task:7', gen: 1 }], // id repeated (pushall): resolved
   ]],
   ['generation survives pause/resume, repeated id and late subtask_id', [
     [0, full('7'), { ok: true, id: 'task:7', gen: 0 }],
@@ -195,7 +196,8 @@ const CASES = [
     [5, { task_id: '2', mc_percent: 3, mc_remaining_time: 80 }, { gen: 1 }],
     [5, { gcode_state: 'RUNNING' }, { gen: 1 }],
     [5, { gcode_state: 'FINISH' }, { gen: 1 }],
-    [5, { gcode_state: 'RUNNING', task_id: '2', mc_percent: 1, mc_remaining_time: 70 }, { ok: true, id: 'task:2', gen: 2, remaining: 70 }],
+    [5, { gcode_state: 'RUNNING', task_id: '2', mc_percent: 1, mc_remaining_time: 70 }, { ok: false, id: 'task:2', gen: 2, remaining: 70 }],
+    [5, { task_id: '2' }, { ok: true, id: 'task:2', gen: 2, remaining: 70 }],
   ]],
   ['terminal -> terminal (FINISH -> IDLE) after an ID boundary does not re-arm the stage boundary', [
     [0, full('1'), { gen: 0 }],
@@ -245,7 +247,8 @@ const CASES = [
     [0, full('7'), { ok: true, id: 'task:7', gen: 0 }],
     [5, { gcode_state: 'FINISH' }, { ok: false, id: 'task:7', gen: 0 }],
     [5, { gcode_state: 'PAUSE' }, { ok: false, id: 'task:7', gen: 0 }],
-    [5, full('7'), { ok: true, id: 'task:7', gen: 1 }],
+    [5, full('7'), { ok: false, id: 'task:7', gen: 1 }],
+    [5, { task_id: '7' }, { ok: true, id: 'task:7', gen: 1 }],
   ]],
   ['r5-1b: latch survives PAUSE + stage-less frames; old ETA/progress dropped at the boundary', [
     [0, full('7', { subtask_name: 'Benchy' }), { ok: true, id: 'task:7', gen: 0, name: 'Benchy' }],
@@ -260,6 +263,7 @@ const CASES = [
     [5, { gcode_state: 'FINISH' }, { gen: 0 }],
     [5, { gcode_state: 'PAUSE' }, { gen: 0 }],
     [5, full('7'), { gen: 1 }],
+    [5, { task_id: '7' }, { gen: 1 }],
     [5, { gcode_state: 'PAUSE' }, { gen: 1 }],
     [5, { gcode_state: 'RUNNING' }, { ok: true, id: 'task:7', gen: 1, remaining: 40 }],
   ]],
@@ -275,7 +279,8 @@ const CASES = [
     [5, { gcode_state: 'FINISH' }, { gen: 0 }],
     [5, { gcode_state: 'PAUSE' }, { gen: 0 }],
     [5, { gcode_state: 'FINISH' }, { gen: 0 }],
-    [5, full('7'), { ok: true, gen: 1 }],
+    [5, full('7'), { ok: false, gen: 1 }],
+    [5, { task_id: '7' }, { ok: true, gen: 1 }],
   ]],
   ['r5-1f: FAILED -> PAUSE -> PREPARE (same id) -> RUNNING: PREPARE consumes the latch', [
     [0, full('7'), { gen: 0 }],
@@ -283,7 +288,8 @@ const CASES = [
     [5, { gcode_state: 'PAUSE' }, { gen: 0 }],
     [5, { gcode_state: 'PREPARE', task_id: '7' }, { gen: 1, id: 'task:7' }],
     [5, { mc_percent: 0, mc_remaining_time: 70 }, { gen: 1 }],
-    [5, { gcode_state: 'RUNNING' }, { ok: true, id: 'task:7', gen: 1, remaining: 70 }],
+    [5, { gcode_state: 'RUNNING' }, { ok: false, id: 'task:7', gen: 1, remaining: 70 }],
+    [5, { task_id: '7' }, { ok: true, id: 'task:7', gen: 1, remaining: 70 }],
   ]],
   ['r5-1g: IDLE -> stage-less frames -> PAUSE -> RUNNING: boundary at RUNNING', [
     [0, full('7'), { gen: 0 }],
@@ -401,6 +407,36 @@ const CASES = [
     [5, { task_id: '0' }, { gen: 1, name: 'Benchy' }],
     [5, { task_id: '2' }, { gen: 1, id: 'task:2', name: undefined }],
   ]],
+  // --- round 7: not eligible while the carry allowance is pending (fail closed) ---
+  ['r7-1: Codex sequence: B RUNNING with fresh ETA but no id yet -> not eligible; id 2 -> eligible, A metadata gone', [
+    [0, full('1', { subtask_name: 'Benchy', gcode_file: 'Metadata/plate_2.gcode' }), { ok: true, name: 'Benchy' }],
+    [5, { gcode_state: 'FINISH' }, { gen: 0 }],
+    [5, { gcode_state: 'PREPARE', task_id: '1', subtask_name: 'Benchy', gcode_file: 'Metadata/plate_2.gcode' }, { ok: false, gen: 1, id: 'task:1', name: 'Benchy' }],
+    [5, { gcode_state: 'RUNNING', mc_percent: 3, mc_remaining_time: 80 }, { ok: false, gen: 1, id: 'task:1', remaining: 80, name: 'Benchy', file: 'Metadata/plate_2.gcode' }],
+    [5, { mc_remaining_time: 79 }, { ok: false, remaining: 79 }],
+    [5, { task_id: '2' }, { ok: true, gen: 1, id: 'task:2', remaining: 79, name: undefined, file: undefined }],
+  ]],
+  ['r7-2: same id arrives later: eligible, A metadata kept (same file restarted)', [
+    [0, full('1', { subtask_name: 'Benchy', gcode_file: 'Metadata/plate_2.gcode' }), { ok: true }],
+    [5, { gcode_state: 'FINISH' }, { gen: 0 }],
+    [5, { gcode_state: 'PREPARE', task_id: '1', subtask_name: 'Benchy', gcode_file: 'Metadata/plate_2.gcode' }, { ok: false, gen: 1 }],
+    [5, { gcode_state: 'RUNNING', mc_percent: 3, mc_remaining_time: 80 }, { ok: false, gen: 1, name: 'Benchy' }],
+    [5, { task_id: '1' }, { ok: true, gen: 1, id: 'task:1', remaining: 80, name: 'Benchy', file: 'Metadata/plate_2.gcode' }],
+  ]],
+  ['r7-3: invalid id (0) keeps the allowance pending: still not eligible', [
+    [0, full('1'), { ok: true }],
+    [5, { gcode_state: 'FINISH' }, { gen: 0 }],
+    [5, { gcode_state: 'RUNNING', task_id: '1', mc_percent: 3, mc_remaining_time: 80 }, { ok: false, gen: 1 }],
+    [5, { task_id: '0' }, { ok: false, gen: 1 }],
+    [5, { task_id: '2' }, { ok: true, gen: 1, id: 'task:2' }],
+  ]],
+  ['r7-4: a new terminal stage clears the pending allowance; the next fresh run is eligible', [
+    [0, full('1'), { ok: true }],
+    [5, { gcode_state: 'FINISH' }, { gen: 0 }],
+    [5, { gcode_state: 'RUNNING', task_id: '1', mc_percent: 3, mc_remaining_time: 80 }, { ok: false, gen: 1 }],
+    [5, { gcode_state: 'FAILED' }, { ok: false, gen: 1 }],
+    [5, { gcode_state: 'RUNNING', task_id: '3', mc_percent: 1, mc_remaining_time: 50 }, { ok: true, gen: 2, id: 'task:3', remaining: 50 }],
+  ]],
   ['a print that hangs after RUNNING (MQTT silent) is not eligible after the window', [
     [0, full('1'), { ok: true, id: 'task:1' }],
     [119, { nozzle_temper: 200 }, { ok: true, id: 'task:1' }],
@@ -439,7 +475,8 @@ describe('ongoing-print: run identity + timing across partial frames', () => {
     const fs = require('fs');
     const src = fs.readFileSync(require.resolve('../ongoing-print.js'), 'utf8');
     const read = new Set([...src.matchAll(/\bstatus\.([a-z_]+)/g)].map(m => m[1]));
-    const printerScoped = new Set(['stage', 'run_gen']); // live state + the generation itself
+    // live state, the generation itself, the carry-pending flag (recomputed every frame)
+    const printerScoped = new Set(['stage', 'run_gen', 'provisional']);
     for (const f of read) expect({ f, ok: bambu.RUN_SCOPED_FIELDS.includes(f) || printerScoped.has(f) }).toEqual({ f, ok: true });
   });
 
@@ -468,6 +505,7 @@ describe('ongoing-print: run identity + timing across partial frames', () => {
     const tokenA = ongoing.derivePrefill(got, new Date()).prefill.printRunId;
     send({ gcode_state: 'FINISH' });
     send(full('12'));                                   // run B, same task_id
+    send({ task_id: '12' });                            // id repeated (pushall): allowance resolved, eligible
     const tokenB = ongoing.derivePrefill(got, new Date()).prefill.printRunId;
     expect(tokenB).not.toBe(tokenA);                    // route compares body.printRunId !== prefill.printRunId -> 409
   });

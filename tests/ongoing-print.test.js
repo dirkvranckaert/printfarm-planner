@@ -250,11 +250,38 @@ describe('ongoing-print routes', () => {
     send({ gcode_state: 'FINISH' });
     send({ ...runningFrame, subtask_name: 'Run B' });                 // same task_id, new run
     liveStatus = live;
+    expect((await get()).status).toBe(422);                           // allowance pending: id may be A's carry
+    send({ task_id: '88' });                                          // id repeated (pushall): resolved
+    liveStatus = live;
     expect((await get()).status).toBe(200);                           // B is eligible again
     const res = await post({ printRunId: opened, name: 'A fields' });
     expect(res.status).toBe(409);
     expect(jobCount()).toBe(0);
     expect((await post({})).status).toBe(201);                        // reopened modal (B's token) works
+  });
+
+  test('round 7: carry allowance pending (stale A id/metadata, B fresh ETA, no id yet) → GET 422, POST 422, nothing created; id frame resolves', async () => {
+    const bambu = require('../bambu.js');
+    const serial = 'SER-ROUTE-R7';
+    let live = null;
+    bambu.onUpdate((s, st) => { if (s === serial) live = st; });
+    const send = print => bambu._parseMessage(serial, Buffer.from(JSON.stringify({ print })));
+    send({ gcode_state: 'RUNNING', task_id: '5', mc_percent: 50, mc_remaining_time: 40, subtask_name: 'Run A', gcode_file: 'Metadata/plate_2.gcode' });
+    send({ gcode_state: 'FINISH' });
+    send({ gcode_state: 'PREPARE', task_id: '5', subtask_name: 'Run A', gcode_file: 'Metadata/plate_2.gcode' });
+    send({ gcode_state: 'RUNNING', mc_percent: 3, mc_remaining_time: 80 });   // B: fresh timing, no id
+    liveStatus = live;
+    expect(live.provisional).toBe(true);
+    expect((await get()).status).toBe(422);
+    expect((await post({ name: 'A name' })).status).toBe(422);
+    expect(jobCount()).toBe(0);
+    send({ task_id: '6' });                                                    // B's own id: resolved, A metadata dropped
+    liveStatus = live;
+    const res = await get();
+    expect(res.status).toBe(200);
+    expect(res.body.name).toBe('');
+    expect(res.body.plate_name).toBeNull();
+    expect((await post({})).status).toBe(201);
   });
 
   test('stale telemetry: GET and POST → 422, nothing created', async () => {

@@ -190,6 +190,8 @@ function parseMessage(serial, payload) {
     // C set                       invalid id (0 / blank)         nothing (C stays)
     // C=0, L set                  T != L                         BOUNDARY
     // L null                      T                              adopt, no bump
+    // provisional = (C != null) after the frame: ongoing-print.js refuses to
+    // create a job (GET/POST 422, button hidden) until a stable id resolves C.
     // Why C: the PREPARE frame after a finished print still repeats the previous
     // run's task_id; the real id of the new run follows in a later frame. That
     // later id (same or different) must not be a second boundary, so the new
@@ -224,6 +226,9 @@ function parseMessage(serial, payload) {
     }
     next.pending_boundary = pending;
     next.carry_task_id = carry;
+    // Fail closed: while the allowance is pending, the cached id + metadata may
+    // be the previous run's. ongoing-print.js treats provisional as not eligible.
+    next.provisional = carry !== null;
     if (newTask !== null) next.last_stable_task_id = newTask;
     // Stamp for the ETA only: updated_at is refreshed by every frame
     // (temperatures, AMS, ...), so it cannot tell whether the ETA is current.
