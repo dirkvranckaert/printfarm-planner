@@ -182,7 +182,7 @@ function printerDetailHtml(s, printer) {
     if (linkedJob) {
       const label = linkedJob.orderNr ? `#${linkedJob.orderNr} — ${linkedJob.name}` : linkedJob.name;
       html += `<div class="spopup-linked-job" data-job-id="${linkedJob.id}" title="Go to job">🔗 ${escHtml(label)}</div>`;
-    } else if (s.stage === 'RUNNING' && s.remaining > 0) {
+    } else if (s.stage === 'RUNNING' && s.remaining > 0 && !(s.progress >= 100) && Date.now() - Date.parse(s.updated_at) <= 120000) {
       // Printing with NO linked job: offer to create one from the live print.
       html += `<button type="button" class="btn btn-primary btn-sm spopup-create-job" data-printer-id="${printer.id}" title="Create a job from this ongoing print and link it to the printer">＋ Create job from this print</button>`;
     }
@@ -4857,6 +4857,7 @@ async function openOngoingJobModal(printerId) {
     `Started ~${fmt(pre.start)} (${pre.elapsedMins} min ago) · ends ~${fmt(pre.end)} · ${pre.durationMins} min total`;
   const m = document.getElementById('ongoing-job-modal');
   m.dataset.printerId = String(printerId);
+  m.dataset.printRunId = pre.printRunId || '';
   m.classList.remove('hidden');
 }
 
@@ -4868,6 +4869,7 @@ async function confirmOngoingJob() {
   btn.disabled = true;
   try {
     await api('POST', `/api/printers/${printerId}/ongoing-print/job`, {
+      printRunId: m.dataset.printRunId || '',
       name: document.getElementById('ongoing-job-name').value,
       plate_name: document.getElementById('ongoing-job-plate').value,
       items: document.getElementById('ongoing-job-items').value,

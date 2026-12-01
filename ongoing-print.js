@@ -15,6 +15,12 @@
 const { trimPrevCoolDown } = require('./cooldown-trim');
 
 const STATUS = 'Printing';
+// Live telemetry older than this is not trusted: Bambu's cache keeps RUNNING +
+// the last ETA forever if MQTT stops delivering (bambu.js stamps updated_at on
+// every message). The client button uses the same window.
+const MAX_STATUS_AGE_MS = 120_000;
+// Sanity cap on a reported ETA (30 days); anything beyond is garbage telemetry.
+const MAX_REMAINING_MINS = 30 * 24 * 60;
 
 function fail(code, error) { return { ok: false, code, error }; }
 
@@ -27,6 +33,12 @@ function fail(code, error) { return { ok: false, code, error }; }
  * mc_percent is an integer, so elapsed carries up to ~0.5% of total as error;
  * the live realign (realign.js) keeps the END exact afterwards.
  *
+ * Unusable telemetry is rejected with 422: stale (no update within
+ * MAX_STATUS_AGE_MS), remaining <= 0 or absurdly large, progress >= 100 with
+ * time still left (a 100% snapshot would collapse the elapsed part to 0 and
+ * discard the whole print so far; the next frames settle it), or derived
+ * timestamps outside the JS Date range.
+ *
  * remaining <= 0 is rejected: Bambu reports 0 during the first frames of a
  * print (heating / prep) and a real ETA is needed to size the block.
  *
@@ -35,18 +47,30 @@ function fail(code, error) { return { ok: false, code, error }; }
 function derivePrefill(status, now) {
   if (!status) return fail(422, 'No live status for this printer.');
   if (status.stage !== 'RUNNING') return fail(422, 'Printer is not printing.');
+  const nowMs = now.getTime();
+  const updatedMs = Date.parse(status.updated_at);
+  if (!Number.isFinite(updatedMs) || Math.abs(nowMs - updatedMs) > MAX_STATUS_AGE_MS) {
+    return fail(422, 'Printer telemetry is stale. Wait for a fresh update from the printer.');
+  }
   const remaining = Number(status.remaining);
-  if (!Number.isFinite(remaining) || remaining <= 0) {
-    return fail(422, 'Printer has not reported a remaining time yet. Try again in a moment.');
+  if (!Number.isFinite(remaining) || remaining <= 0 || remaining > MAX_REMAINING_MINS) {
+    return fail(422, 'Printer has not reported a usable remaining time yet. Try again in a moment.');
   }
   const pct = Number(status.progress);
+  if (Number.isFinite(pct) && pct >= 100) {
+    return fail(422, 'Printer reports 100% but still has time left. Try again in a moment.');
+  }
   let elapsed = 0;
-  if (Number.isFinite(pct) && pct > 0 && pct < 100) {
+  if (Number.isFinite(pct) && pct > 0) {
     elapsed = Math.round(remaining / (1 - pct / 100) - remaining);
   }
   const remainingMins = Math.round(remaining);
   const durationMins = elapsed + remainingMins;
-  const nowMs = now.getTime();
+  const startMs = nowMs - elapsed * 60000;
+  const endMs = nowMs + remainingMins * 60000;
+  if (Number.isNaN(new Date(startMs).getTime()) || Number.isNaN(new Date(endMs).getTime())) {
+    return fail(422, 'Printer telemetry is not usable.');
+  }
   const plate = /plate_(\d+)\.gcode/i.exec(status.gcode_file || '');
   return {
     ok: true,
@@ -56,10 +80,19 @@ function derivePrefill(status, now) {
       elapsedMins: elapsed,
       remainingMins,
       durationMins,
-      start: new Date(nowMs - elapsed * 60000).toISOString(),
-      end: new Date(nowMs + remainingMins * 60000).toISOString(),
+      start: new Date(startMs).toISOString(),
+      end: new Date(endMs).toISOString(),
+      printRunId: printRunId(status),
     },
   };
+}
+
+/**
+ * Identity of the print currently on the printer. GET hands it out, POST must
+ * echo it, so a modal opened for print A can never create a job from print B.
+ */
+function printRunId(status) {
+  return [status.task_id ?? '', status.gcode_file ?? '', status.job_name ?? ''].join('|');
 }
 
 /** Any job holding a link to this printer (inactive statuses never keep one). */
@@ -103,4 +136,4 @@ function createJob({ db, printer, prefill, fields, coolDownMins, warmUpMins, ite
   return tx();
 }
 
-module.exports = { STATUS, derivePrefill, findLinkedJob, check, createJob };
+module.exports = { STATUS, MAX_STATUS_AGE_MS, MAX_REMAINING_MINS, printRunId, derivePrefill, findLinkedJob, check, createJob };

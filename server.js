@@ -778,22 +778,41 @@ app.get('/api/printers/:id/ongoing-print', (req, res) => {
   if (ctx.error) return res.status(ctx.error.code).json({ error: ctx.error.error });
   res.json(ctx.prefill);
 });
+// Strict body validation for the ongoing-print overrides (bad type -> 400, never
+// a 500 from the SQLite binder or a silently coerced value).
+function parseOngoingBody(b) {
+  for (const f of ['name', 'plate_name', 'customerName', 'orderNr', 'project', 'printRunId']) {
+    if (b[f] !== undefined && b[f] !== null && typeof b[f] !== 'string') return { error: `${f} must be a string` };
+  }
+  let items = null;
+  if (b.items !== undefined && b.items !== null && b.items !== '') {
+    const n = typeof b.items === 'number' ? b.items : (typeof b.items === 'string' ? Number(b.items) : NaN);
+    if (!Number.isInteger(n) || n < 0) return { error: 'items must be a non-negative integer' };
+    items = n;
+  }
+  return { items };
+}
 app.post('/api/printers/:id/ongoing-print/job', (req, res) => {
+  const body = req.body || {};
+  const parsed = parseOngoingBody(body);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
   const ctx = ongoingPrintContext(req);
   if (ctx.error) return res.status(ctx.error.code).json({ error: ctx.error.error });
   const { printer, prefill } = ctx;
-  const name = (typeof req.body.name === 'string' && req.body.name.trim()) || prefill.name || `Ongoing print on ${printer.name}`;
-  const plate_name = typeof req.body.plate_name === 'string' ? (req.body.plate_name.trim() || null) : undefined;
-  const { items } = resolveJobItems(req.body.items, 0);
+  if (body.printRunId !== prefill.printRunId) {
+    return res.status(409).json({ error: 'The print on this printer changed. Reopen the dialog.' });
+  }
+  const name = (typeof body.name === 'string' && body.name.trim()) || prefill.name || `Ongoing print on ${printer.name}`;
+  const plate_name = typeof body.plate_name === 'string' ? (body.plate_name.trim() || null) : undefined;
   const result = ongoingPrint.createJob({
     db, printer, prefill,
-    fields: { name, customerName: req.body.customerName || null, orderNr: req.body.orderNr || null, plate_name },
+    fields: { name, customerName: body.customerName || null, orderNr: body.orderNr || null, plate_name },
     coolDownMins: resolveJobCoolDown(null, printer.id),
     warmUpMins: resolveJobWarmUp(null, printer.id),
-    items,
+    items: parsed.items,
   });
   if (!result.ok) return res.status(result.code).json({ error: result.error });
-  applyProjectToJob(result.id, req.body.project);
+  applyProjectToJob(result.id, body.project);
   broadcastJobsUpdated();
   const job = db.prepare('SELECT * FROM jobs WHERE id=?').get(result.id);
   res.status(201).json(job);
