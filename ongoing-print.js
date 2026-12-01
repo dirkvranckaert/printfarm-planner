@@ -108,17 +108,19 @@ function stableId(v) {
 
 /**
  * Identity of the print currently on the printer: the printer's own task_id
- * only. subtask_id is optional and can arrive late for the same run, so it is
- * never part of the token (it would flip the token mid-modal). File / job name / plate
- * are display data and never part of it (they arrive incrementally and repeat
- * across runs). null = identity cannot be established -> creation refused.
+ * plus the run generation (bambu.js run_gen: a monotonic counter bumped at every
+ * true run boundary, so the SAME task_id restarted after FINISH is a new token).
+ * subtask_id is optional and can arrive late for the same run, so it is never
+ * part of the token (it would flip the token mid-modal); neither do pause/resume
+ * change it. File / job name / plate are display data and never part of it.
+ * null = identity cannot be established -> creation refused.
  * GET hands it out, POST must echo it, so a modal opened for print A can never
  * create a job from print B.
  */
 function printRunId(status) {
   const task = stableId(status && status.task_id);
   if (!task) return null;
-  return `task:${task}`;
+  return `task:${task}#${Number(status.run_gen) || 0}`;
 }
 
 /** Server-side eligibility for the "create job" button (no browser clock). */

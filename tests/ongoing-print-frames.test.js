@@ -1,19 +1,24 @@
 // Run identity + timing freshness across partial Bambu MQTT frames.
 //
 // One model (bambu.js parseMessage + ongoing-print.js derivePrefill):
-//   identity      = task_id only
-//   run boundary  = (a) a stable task_id differs from the cached stable one, or
-//                   (b) FINISH / FAILED / IDLE -> PREPARE / RUNNING.
-//                   PAUSE <-> RUNNING is never a boundary. A boundary drops the
-//                   cached task_id, subtask_id, mc_remaining_time, mc_percent
-//                   and the ETA stamp (the same frame's own fields then apply).
-//   eligibility   = RUNNING + task_id + ETA stamped <= 120 s ago (server clock)
-//                   + progress received since the boundary.
+//   identity      = task:<task_id>#<run generation>. The generation is a
+//                   monotonic counter in the status cache (run_gen), +1 at every
+//                   true boundary, never on pause/resume or a late subtask_id.
+//   run boundary  = (a) a stable task_id differs from the LAST STABLE one (an
+//                   invalid id, 0 / blank, never overwrites it), or
+//                   (b) FINISH / FAILED / IDLE -> PREPARE / RUNNING, unless an
+//                   ID boundary already opened the run since the terminal stage.
+//                   PAUSE <-> RUNNING is never a boundary. A boundary drops ALL
+//                   run-scoped fields (bambu.RUN_SCOPED_FIELDS: ids, name, file,
+//                   ETA + stamp, progress); the same frame's own fields then apply.
+//   eligibility   = RUNNING + stable current task_id + ETA stamped <= 120 s ago
+//                   (server clock) + progress received since the boundary.
 //
 // Each case is a frame sequence: [secondsSincePreviousFrame, print payload,
-// expectation after the frame]. expect.ok = canCreateJob, expect.id = the token
-// GET hands out / POST must echo (null = no identity). expect.remaining = the
-// cached ETA the next prefill would use.
+// expectation after the frame]. expect.ok = canCreateJob, expect.id = the task
+// part of the token GET hands out / POST must echo (null = no identity),
+// expect.gen = the run generation in it, expect.remaining = the cached ETA the
+// next prefill would use, expect.name / expect.file = cached run metadata.
 const bambu = require('../bambu.js');
 const ongoing = require('../ongoing-print');
 
@@ -136,6 +141,105 @@ const CASES = [
     [5, { mc_percent: 100, mc_remaining_time: 0 }, { ok: false, id: 'task:1' }],
     [5, { gcode_state: 'RUNNING', task_id: '2' }, { ok: false, id: 'task:2', remaining: undefined }],
   ]],
+  // --- round 4 (verbatim Codex sequences) + adversarial rows ---
+  ['r4-1: same task_id FINISH -> RUNNING gets a NEW generation (old modal token dies)', [
+    [0, full('7'), { ok: true, id: 'task:7', gen: 0 }],
+    [5, { gcode_state: 'FINISH' }, { ok: false, id: 'task:7', gen: 0 }],
+    [5, full('7'), { ok: true, id: 'task:7', gen: 1 }],
+  ]],
+  ['generation survives pause/resume, repeated id and late subtask_id', [
+    [0, full('7'), { ok: true, id: 'task:7', gen: 0 }],
+    [5, { gcode_state: 'PAUSE' }, { gen: 0 }],
+    [5, { gcode_state: 'RUNNING', task_id: '7', subtask_id: '3' }, { ok: true, id: 'task:7', gen: 0 }],
+    [5, { subtask_id: '4' }, { ok: true, id: 'task:7', gen: 0 }],
+  ]],
+  ['generation is monotonic across three runs', [
+    [0, full('1'), { gen: 0 }],
+    [5, full('2'), { gen: 1 }],
+    [5, { gcode_state: 'FINISH' }, { gen: 1 }],
+    [5, full('2'), { gen: 2 }],
+  ]],
+  ['r4-2: task 1 -> task_id 0 -> task 2: task 2 is a boundary, task 1 telemetry dropped', [
+    [0, full('1', { mc_percent: 90, mc_remaining_time: 40 }), { ok: true, id: 'task:1', gen: 0 }],
+    [5, { task_id: '0' }, { ok: false, id: null, gen: 0 }],
+    [5, { task_id: '2' }, { ok: false, id: 'task:2', gen: 1, remaining: undefined }],
+    [5, { mc_remaining_time: 60, mc_percent: 2 }, { ok: true, id: 'task:2', gen: 1, remaining: 60 }],
+  ]],
+  ['invalid id twice in a row still compares against the last stable id', [
+    [0, full('1'), { ok: true, id: 'task:1', gen: 0 }],
+    [5, { task_id: '0' }, { ok: false, id: null, gen: 0 }],
+    [5, { task_id: '' }, { ok: false, id: null, gen: 0 }],
+    [5, { task_id: '3' }, { ok: false, id: 'task:3', gen: 1, remaining: undefined }],
+  ]],
+  ['invalid id then the SAME stable id again: no boundary, telemetry + generation kept', [
+    [0, full('1'), { ok: true, id: 'task:1', gen: 0 }],
+    [5, { task_id: '0' }, { ok: false, id: null, gen: 0 }],
+    [5, { task_id: '1' }, { ok: true, id: 'task:1', gen: 0, remaining: 40 }],
+  ]],
+  ['r4-3: FINISH, task 2 + progress + ETA, then PREPARE: no second reset', [
+    [0, full('1'), { ok: true, id: 'task:1', gen: 0 }],
+    [5, { gcode_state: 'FINISH' }, { ok: false, id: 'task:1', gen: 0 }],
+    [5, { task_id: '2', mc_percent: 3, mc_remaining_time: 80 }, { ok: false, id: 'task:2', gen: 1, remaining: 80 }],
+    [5, { gcode_state: 'PREPARE' }, { ok: false, id: 'task:2', gen: 1, remaining: 80 }],
+    [5, { gcode_state: 'RUNNING' }, { ok: true, id: 'task:2', gen: 1, remaining: 80 }],
+  ]],
+  ['r4-3b: same split frames but stage-only frame is RUNNING directly', [
+    [0, full('1'), { ok: true, id: 'task:1', gen: 0 }],
+    [5, { gcode_state: 'FAILED' }, { gen: 0 }],
+    [5, { task_id: '2', mc_percent: 3, mc_remaining_time: 80 }, { gen: 1 }],
+    [5, { gcode_state: 'RUNNING' }, { ok: true, id: 'task:2', gen: 1, remaining: 80 }],
+  ]],
+  ['after an ID-opened run ends, the NEXT terminal -> active is a boundary again', [
+    [0, full('1'), { gen: 0 }],
+    [5, { gcode_state: 'FINISH' }, { gen: 0 }],
+    [5, { task_id: '2', mc_percent: 3, mc_remaining_time: 80 }, { gen: 1 }],
+    [5, { gcode_state: 'RUNNING' }, { gen: 1 }],
+    [5, { gcode_state: 'FINISH' }, { gen: 1 }],
+    [5, { gcode_state: 'RUNNING', task_id: '2', mc_percent: 1, mc_remaining_time: 70 }, { ok: true, id: 'task:2', gen: 2, remaining: 70 }],
+  ]],
+  ['terminal -> terminal (FINISH -> IDLE) after an ID boundary does not re-arm the stage boundary', [
+    [0, full('1'), { gen: 0 }],
+    [5, { gcode_state: 'FINISH' }, { gen: 0 }],
+    [5, { task_id: '2', mc_percent: 3, mc_remaining_time: 80 }, { gen: 1 }],
+    [5, { gcode_state: 'IDLE' }, { gen: 1 }],
+    [5, { gcode_state: 'RUNNING' }, { ok: true, id: 'task:2', gen: 1, remaining: 80 }],
+  ]],
+  ['frame carrying FINISH + a new task_id: boundary once, later RUNNING is not another', [
+    [0, full('1'), { gen: 0 }],
+    [5, { gcode_state: 'FINISH', task_id: '2', mc_percent: 3, mc_remaining_time: 80 }, { gen: 1, id: 'task:2' }],
+    [5, { gcode_state: 'RUNNING' }, { ok: true, id: 'task:2', gen: 1, remaining: 80 }],
+  ]],
+  ['stage boundary then the id arrives later: that id is the first stable id, no second boundary', [
+    [0, full('1'), { gen: 0 }],
+    [5, { gcode_state: 'FINISH' }, { gen: 0 }],
+    [5, { gcode_state: 'RUNNING', mc_percent: 2, mc_remaining_time: 55 }, { ok: false, id: null, gen: 1, remaining: 55 }],
+    [5, { task_id: '2' }, { ok: true, id: 'task:2', gen: 1, remaining: 55 }],
+  ]],
+  ['stage boundary with an invalid id, then a stable id: still one boundary', [
+    [0, full('1'), { gen: 0 }],
+    [5, { gcode_state: 'FINISH' }, { gen: 0 }],
+    [5, { gcode_state: 'RUNNING', task_id: '0', mc_percent: 2, mc_remaining_time: 55 }, { ok: false, id: null, gen: 1 }],
+    [5, { task_id: '1' }, { ok: true, id: 'task:1', gen: 1, remaining: 55 }],
+  ]],
+  ['r4-4: new run sends id + progress + ETA before name/file: no old name/plate in the cache', [
+    [0, full('1', { subtask_name: 'Benchy', gcode_file: 'Metadata/plate_2.gcode' }), { ok: true, id: 'task:1', name: 'Benchy', file: 'Metadata/plate_2.gcode' }],
+    [5, { task_id: '2', mc_percent: 3, mc_remaining_time: 80 }, { ok: true, id: 'task:2', gen: 1, name: undefined, file: undefined }],
+    [5, { subtask_name: 'Cube', gcode_file: 'Metadata/plate_1.gcode' }, { ok: true, id: 'task:2', name: 'Cube', file: 'Metadata/plate_1.gcode' }],
+  ]],
+  ['run metadata cleared at a stage boundary too (same task_id restart)', [
+    [0, full('1', { subtask_name: 'Benchy', gcode_file: 'Metadata/plate_2.gcode' }), { name: 'Benchy' }],
+    [5, { gcode_state: 'FINISH' }, { name: 'Benchy', file: 'Metadata/plate_2.gcode' }],
+    [5, { gcode_state: 'RUNNING' }, { name: undefined, file: undefined }],
+  ]],
+  ['run metadata survives pause/resume and an invalid-id blip', [
+    [0, full('1', { subtask_name: 'Benchy', gcode_file: 'Metadata/plate_2.gcode' }), { name: 'Benchy' }],
+    [5, { gcode_state: 'PAUSE' }, { name: 'Benchy' }],
+    [5, { gcode_state: 'RUNNING', task_id: '0' }, { name: 'Benchy', file: 'Metadata/plate_2.gcode' }],
+  ]],
+  ['printer-scoped fields survive a boundary (temperatures, AMS slots)', [
+    [0, full('1', { nozzle_temper: 210, bed_temper: 60 }), { gen: 0 }],
+    [5, full('2'), { gen: 1, nozzle: 210, bed: 60 }],
+  ]],
   ['a print that hangs after RUNNING (MQTT silent) is not eligible after the window', [
     [0, full('1'), { ok: true, id: 'task:1' }],
     [119, { nozzle_temper: 200 }, { ok: true, id: 'task:1' }],
@@ -155,10 +259,27 @@ describe('ongoing-print: run identity + timing across partial frames', () => {
       jest.setSystemTime(new Date(Date.now() + dt * 1000));
       bambu._parseMessage(serial, Buffer.from(JSON.stringify({ print })));
       const where = `step ${n} ${JSON.stringify(print)}`;
-      expect({ where, ok: ongoing.canCreateJob(got, new Date()) }).toEqual({ where, ok: exp.ok });
-      expect({ where, id: ongoing.printRunId(got) }).toEqual({ where, id: exp.id });
+      const token = ongoing.printRunId(got);
+      if ('ok' in exp) expect({ where, ok: ongoing.canCreateJob(got, new Date()) }).toEqual({ where, ok: exp.ok });
+      if ('id' in exp) expect({ where, id: token && token.replace(/#\d+$/, '') }).toEqual({ where, id: exp.id });
+      if ('gen' in exp) expect({ where, gen: got.run_gen }).toEqual({ where, gen: exp.gen });
       if ('remaining' in exp) expect({ where, remaining: got.remaining }).toEqual({ where, remaining: exp.remaining });
+      if ('name' in exp) expect({ where, name: got.job_name }).toEqual({ where, name: exp.name });
+      if ('file' in exp) expect({ where, file: got.gcode_file }).toEqual({ where, file: exp.file });
+      if ('nozzle' in exp) expect({ where, nozzle: got.nozzle_temp }).toEqual({ where, nozzle: exp.nozzle });
+      if ('bed' in exp) expect({ where, bed: got.bed_temp }).toEqual({ where, bed: exp.bed });
     });
+  });
+
+  // Every field derivePrefill reads from the cache is either run-scoped
+  // (cleared at a boundary) or printer-scoped/live. Pins the sweep so a new
+  // prefill input cannot be added without a decision.
+  test('sweep: every cache field prefill reads is run-scoped or on the printer-scoped list', () => {
+    const fs = require('fs');
+    const src = fs.readFileSync(require.resolve('../ongoing-print.js'), 'utf8');
+    const read = new Set([...src.matchAll(/\bstatus\.([a-z_]+)/g)].map(m => m[1]));
+    const printerScoped = new Set(['stage', 'run_gen']); // live state + the generation itself
+    for (const f of read) expect({ f, ok: bambu.RUN_SCOPED_FIELDS.includes(f) || printerScoped.has(f) }).toEqual({ f, ok: true });
   });
 
   test('modal flow: GET token survives resume + late subtask_id, POST of a different run mismatches', () => {
@@ -175,5 +296,18 @@ describe('ongoing-print: run identity + timing across partial frames', () => {
     send({ gcode_state: 'FINISH' });
     send(full('13', { gcode_state: 'RUNNING' }));
     expect(ongoing.derivePrefill(got, new Date()).prefill.printRunId).not.toBe(token); // different run -> 409
+  });
+
+  test('modal flow (round 4 #1): same task_id restarted after FINISH -> token mismatch (POST 409)', () => {
+    const serial = 'SER-FRAMES-FLOW2';
+    let got = null;
+    bambu.onUpdate((s, st) => { if (s === serial) got = st; });
+    const send = print => bambu._parseMessage(serial, Buffer.from(JSON.stringify({ print })));
+    send(full('12'));
+    const tokenA = ongoing.derivePrefill(got, new Date()).prefill.printRunId;
+    send({ gcode_state: 'FINISH' });
+    send(full('12'));                                   // run B, same task_id
+    const tokenB = ongoing.derivePrefill(got, new Date()).prefill.printRunId;
+    expect(tokenB).not.toBe(tokenA);                    // route compares body.printRunId !== prefill.printRunId -> 409
   });
 });

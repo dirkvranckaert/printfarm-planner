@@ -119,7 +119,18 @@ function parseAms(p) {
 // Run-boundary model for the ongoing-print feature (see parseMessage).
 const TERMINAL_STAGES = new Set(['FINISH', 'FAILED', 'IDLE']);
 const ACTIVE_STAGES = new Set(['PREPARE', 'RUNNING']);
-const RUN_SCOPED_FIELDS = ['task_id', 'subtask_id', 'remaining', 'remaining_at', 'progress'];
+// THE list of run-scoped cache fields: everything the ongoing-print prefill
+// reads that describes ONE print run. All are dropped at every run boundary
+// (the boundary frame's own fields are applied afterwards). Everything else in
+// the cache is printer-scoped (stage, temperatures, AMS slots, updated_at) or
+// boundary bookkeeping (run_gen, last_stable_task_id, run_open); a frame test
+// pins that every field ongoing-print.js reads is in one of the groups.
+const RUN_SCOPED_FIELDS = [
+  'task_id', 'subtask_id',      // identity
+  'job_name', 'gcode_file',     // display metadata (name + plate derive from these)
+  'remaining', 'remaining_at',  // ETA + its stamp
+  'progress',
+];
 // A usable id is non-blank and not all zeros (0 = print not started via cloud).
 function stableTaskId(v) {
   if (v === undefined || v === null) return null;
@@ -144,17 +155,34 @@ function parseMessage(serial, payload) {
     const next = { ...prev, updated_at: now };
 
     // Run boundary (ongoing-print identity + timing, see ongoing-print.js).
-    // A new run starts only when (a) a stable task_id differs from the cached
-    // stable one, or (b) the printer leaves a terminal stage (FINISH / FAILED /
-    // IDLE) for an active one. PAUSE <-> RUNNING is never a boundary. At a
-    // boundary every run-scoped cached value (ids, ETA, progress, ETA stamp)
-    // is dropped; this frame's own fields are applied right below.
+    // A new run starts only when
+    //  (a) a stable task_id differs from the LAST STABLE one (an invalid id,
+    //      0 / blank, never overwrites it: task 1 -> '0' -> task 2 is a
+    //      boundary), or
+    //  (b) the printer leaves a terminal stage (FINISH / FAILED / IDLE) for an
+    //      active one, unless an ID boundary already opened the run since the
+    //      terminal stage was entered (split frames: FINISH, task 2 + ETA,
+    //      PREPARE must reset once, not twice).
+    // PAUSE <-> RUNNING and a late subtask_id are never boundaries. Each
+    // boundary bumps the monotonic run_gen (part of the POST token), drops
+    // every RUN_SCOPED_FIELDS value; this frame's own fields apply below.
     const newTask = stableTaskId(p.task_id);
-    const oldTask = stableTaskId(prev.task_id);
-    const newRun =
-      (newTask !== null && oldTask !== null && newTask !== oldTask) ||
-      (TERMINAL_STAGES.has(prev.stage) && ACTIVE_STAGES.has(p.gcode_state));
-    if (newRun) for (const k of RUN_SCOPED_FIELDS) delete next[k];
+    const lastStable = prev.last_stable_task_id ?? null;
+    const idBoundary = newTask !== null && lastStable !== null && newTask !== lastStable;
+    const enteringTerminal = TERMINAL_STAGES.has(p.gcode_state) && !TERMINAL_STAGES.has(prev.stage);
+    // Run already opened since the terminal stage (cleared on entering one).
+    const runOpen = enteringTerminal ? false : !!prev.run_open;
+    const stageBoundary = TERMINAL_STAGES.has(prev.stage) && ACTIVE_STAGES.has(p.gcode_state) && !runOpen;
+    const newRun = idBoundary || stageBoundary;
+    next.run_gen = prev.run_gen || 0;
+    next.run_open = runOpen;
+    if (newRun) {
+      for (const k of RUN_SCOPED_FIELDS) delete next[k];
+      delete next.last_stable_task_id;   // re-adopted below from this frame, if stable
+      next.run_gen += 1;
+      next.run_open = true;
+    }
+    if (newTask !== null) next.last_stable_task_id = newTask;
     // Stamp for the ETA only: updated_at is refreshed by every frame
     // (temperatures, AMS, ...), so it cannot tell whether the ETA is current.
     // Progress has no stamp: it must merely have been received since the run
@@ -330,4 +358,4 @@ function onUpdate(cb) {
   updateCallbacks.push(cb);
 }
 
-module.exports = { connect, disconnect, reinit, subscribeSerial, isConnected, getStatus, getAllStatuses, onUpdate, _parseMessage: parseMessage };
+module.exports = { connect, disconnect, reinit, subscribeSerial, isConnected, getStatus, getAllStatuses, onUpdate, _parseMessage: parseMessage, RUN_SCOPED_FIELDS };

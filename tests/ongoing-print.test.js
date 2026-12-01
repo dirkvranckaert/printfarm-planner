@@ -109,8 +109,13 @@ describe('ongoing-print.derivePrefill', () => {
   });
 
   test('subtask_id (zero or real) is not part of the identity', () => {
-    expect(ongoing.printRunId({ task_id: '4', subtask_id: '0' })).toBe('task:4');
-    expect(ongoing.printRunId({ task_id: '4', subtask_id: '9' })).toBe('task:4');
+    expect(ongoing.printRunId({ task_id: '4', subtask_id: '0' })).toBe('task:4#0');
+    expect(ongoing.printRunId({ task_id: '4', subtask_id: '9' })).toBe('task:4#0');
+  });
+
+  test('the run generation is part of the identity: same task_id, new generation = new token', () => {
+    expect(ongoing.printRunId({ task_id: '4', run_gen: 0 })).toBe('task:4#0');
+    expect(ongoing.printRunId({ task_id: '4', run_gen: 1 })).toBe('task:4#1');
   });
 
   test('canCreateJob / withEligibility are decided server-side from fresh timing + identity', () => {
@@ -227,6 +232,29 @@ describe('ongoing-print routes', () => {
     expect((await post({ printRunId: undefined })).status).toBe(409); // missing id
     expect((await post({ printRunId: 5 })).status).toBe(400);         // wrong type
     expect(jobCount()).toBe(0);
+  });
+
+  test('round 4 finding 1: modal opened for run A, same task_id FINISH -> RUNNING (run B) → POST 409, nothing created', async () => {
+    const bambu = require('../bambu.js');
+    const serial = 'SER-ROUTE-GEN';
+    let live = null;
+    bambu.onUpdate((s, st) => { if (s === serial) live = st; });
+    const send = print => bambu._parseMessage(serial, Buffer.from(JSON.stringify({ print })));
+    const runningFrame = { gcode_state: 'RUNNING', task_id: '88', mc_percent: 50, mc_remaining_time: 40, subtask_name: 'Run A' };
+    send(runningFrame);
+    liveStatus = live;
+    const opened = (await get()).body.printRunId;                    // modal for run A
+    send({ gcode_state: 'PAUSE' }); send({ gcode_state: 'RUNNING' }); send({ subtask_id: '5' });
+    liveStatus = live;
+    expect((await get()).body.printRunId).toBe(opened);               // pause/resume + late subtask: same run
+    send({ gcode_state: 'FINISH' });
+    send({ ...runningFrame, subtask_name: 'Run B' });                 // same task_id, new run
+    liveStatus = live;
+    expect((await get()).status).toBe(200);                           // B is eligible again
+    const res = await post({ printRunId: opened, name: 'A fields' });
+    expect(res.status).toBe(409);
+    expect(jobCount()).toBe(0);
+    expect((await post({})).status).toBe(201);                        // reopened modal (B's token) works
   });
 
   test('stale telemetry: GET and POST → 422, nothing created', async () => {
