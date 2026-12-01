@@ -131,6 +131,11 @@ const RUN_SCOPED_FIELDS = [
   'remaining', 'remaining_at',  // ETA + its stamp
   'progress',
 ];
+// Split of the list above. Timing is what a boundary frame's split follow-ups
+// legitimately deliver (ETA, progress); the rest is metadata, which a stale-id
+// frame can carry over from the previous run (see carry in parseMessage).
+const RUN_TIMING_FIELDS = ['remaining', 'remaining_at', 'progress'];
+const RUN_METADATA_FIELDS = RUN_SCOPED_FIELDS.filter(f => !RUN_TIMING_FIELDS.includes(f));
 // A usable id is non-blank and not all zeros (0 = print not started via cloud).
 function stableTaskId(v) {
   if (v === undefined || v === null) return null;
@@ -167,16 +172,21 @@ function parseMessage(serial, payload) {
     //  3. stage bound. = P && frame stage in {PREPARE, RUNNING}
     //  4. boundary (2 or 3)         -> G += 1, drop RUN_SCOPED_FIELDS, L = null,
     //                                  P = false;  C = (3 && T == old L) ? T : null
-    //  5. else T != null            -> C = null   (allowance spent by any stable id)
+    //  5. else T != null            -> C = null   (allowance spent by any stable id);
+    //                                  if C was set and T != C: drop RUN_METADATA_FIELDS
     //  6. T != null                 -> L = T
     // state                       frame                         effect
     // --------------------------  ----------------------------  -----------------------
-    // any                         terminal stage (from non-term) P=1 C=0 (no bump)
+    // any                         terminal stage (from non-term) P=1 C=0; no bump, UNLESS the same frame
+    //                                                            carries a different stable id (rule 2:
+    //                                                            G += 1, P = 0, run fields dropped)
     // P=1, any stage incl. PAUSE  PAUSE / stage-less / temps     latch survives, no bump
     // P=1                         PREPARE|RUNNING (T any)        BOUNDARY, P=0; C=T if T==old L
     // P=1                         T != L (even while PAUSE)      BOUNDARY, P=0 (no 2nd reset)
     // P=0                         PAUSE <-> RUNNING / PREPARE    nothing
-    // C set                       T == L or T != L (first stable) adopt T, C=0, NO bump
+    // C set                       T == C (first stable)          adopt T, C=0, NO bump, metadata kept
+    // C set                       T != C (first stable)          adopt T, C=0, NO bump, drop provisional
+    //                                                            metadata (RUN_METADATA_FIELDS), keep timing
     // C set                       invalid id (0 / blank)         nothing (C stays)
     // C=0, L set                  T != L                         BOUNDARY
     // L null                      T                              adopt, no bump
@@ -205,6 +215,11 @@ function parseMessage(serial, payload) {
       pending = false;
       carry = (stageBoundary && newTask !== null && newTask === lastStable) ? newTask : null;
     } else if (newTask !== null) {
+      // Allowance spent. Metadata applied while it was pending is provisional
+      // (the stale-id frame carries the previous run's name/file): a DIFFERENT
+      // id drops it (this frame's own metadata applies below); the SAME id
+      // (same file restarted) keeps it. Timing is never dropped here.
+      if (carry !== null && newTask !== carry) for (const k of RUN_METADATA_FIELDS) delete next[k];
       carry = null;
     }
     next.pending_boundary = pending;
