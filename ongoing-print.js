@@ -16,8 +16,10 @@ const { trimPrevCoolDown } = require('./cooldown-trim');
 
 const STATUS = 'Printing';
 // Live telemetry older than this is not trusted: Bambu's cache keeps RUNNING +
-// the last ETA forever if MQTT stops delivering (bambu.js stamps updated_at on
-// every message). The client button uses the same window.
+// the last ETA forever if MQTT stops delivering. Age is measured on `timing_at`
+// (bambu.js: stamped only when mc_remaining_time / mc_percent arrive), never on
+// the cache-wide updated_at that every partial frame refreshes. The server
+// decides (canCreateJob); the browser clock is never compared.
 const MAX_STATUS_AGE_MS = 120_000;
 // Sanity cap on a reported ETA (30 days); anything beyond is garbage telemetry.
 const MAX_REMAINING_MINS = 30 * 24 * 60;
@@ -48,9 +50,13 @@ function derivePrefill(status, now) {
   if (!status) return fail(422, 'No live status for this printer.');
   if (status.stage !== 'RUNNING') return fail(422, 'Printer is not printing.');
   const nowMs = now.getTime();
-  const updatedMs = Date.parse(status.updated_at);
-  if (!Number.isFinite(updatedMs) || Math.abs(nowMs - updatedMs) > MAX_STATUS_AGE_MS) {
+  const timingMs = Date.parse(status.timing_at);
+  if (!Number.isFinite(timingMs) || Math.abs(nowMs - timingMs) > MAX_STATUS_AGE_MS) {
     return fail(422, 'Printer telemetry is stale. Wait for a fresh update from the printer.');
+  }
+  const runId = printRunId(status);
+  if (!runId) {
+    return fail(422, 'Cannot identify this print run (no task id from the printer, e.g. started from the printer itself). Plan the job manually.');
   }
   const remaining = Number(status.remaining);
   if (!Number.isFinite(remaining) || remaining <= 0 || remaining > MAX_REMAINING_MINS) {
@@ -82,17 +88,42 @@ function derivePrefill(status, now) {
       durationMins,
       start: new Date(startMs).toISOString(),
       end: new Date(endMs).toISOString(),
-      printRunId: printRunId(status),
+      printRunId: runId,
     },
   };
 }
 
+// A usable id is non-blank and not all zeros (Bambu reports 0 for prints that
+// were not started through the cloud).
+function stableId(v) {
+  if (v === undefined || v === null) return null;
+  const s = String(v).trim();
+  return s && !/^0+$/.test(s) ? s : null;
+}
+
 /**
- * Identity of the print currently on the printer. GET hands it out, POST must
- * echo it, so a modal opened for print A can never create a job from print B.
+ * Identity of the print currently on the printer: the printer's own per-run
+ * ids only (task_id, plus subtask_id when reported). File / job name / plate
+ * are display data and never part of it (they arrive incrementally and repeat
+ * across runs). null = identity cannot be established -> creation refused.
+ * GET hands it out, POST must echo it, so a modal opened for print A can never
+ * create a job from print B.
  */
 function printRunId(status) {
-  return [status.task_id ?? '', status.gcode_file ?? '', status.job_name ?? ''].join('|');
+  const task = stableId(status && status.task_id);
+  if (!task) return null;
+  const sub = stableId(status.subtask_id);
+  return sub ? `task:${task}|sub:${sub}` : `task:${task}`;
+}
+
+/** Server-side eligibility for the "create job" button (no browser clock). */
+function canCreateJob(status, now) {
+  return derivePrefill(status, now).ok;
+}
+
+/** Status payload as sent to clients: live status + server-computed flag. */
+function withEligibility(status, now) {
+  return status && typeof status === 'object' ? { ...status, canCreateJob: canCreateJob(status, now) } : status;
 }
 
 /** Any job holding a link to this printer (inactive statuses never keep one). */
@@ -136,4 +167,4 @@ function createJob({ db, printer, prefill, fields, coolDownMins, warmUpMins, ite
   return tx();
 }
 
-module.exports = { STATUS, MAX_STATUS_AGE_MS, MAX_REMAINING_MINS, printRunId, derivePrefill, findLinkedJob, check, createJob };
+module.exports = { STATUS, MAX_STATUS_AGE_MS, MAX_REMAINING_MINS, printRunId, canCreateJob, withEligibility, derivePrefill, findLinkedJob, check, createJob };

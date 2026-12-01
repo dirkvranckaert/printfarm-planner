@@ -129,7 +129,12 @@ function parseMessage(serial, payload) {
 
     // Merge incremental fields into existing entry (Bambu sends partial updates)
     const prev = statusMap[serial] || {};
-    const next = { ...prev, updated_at: new Date().toISOString() };
+    const now = new Date().toISOString();
+    const next = { ...prev, updated_at: now };
+    // Separate stamp for the inputs that size an ongoing-print job. updated_at
+    // is refreshed by every frame (temperatures, AMS, ...), so it cannot tell
+    // whether the ETA/progress are current.
+    if (p.mc_remaining_time !== undefined || p.mc_percent !== undefined) next.timing_at = now;
 
     if (p.gcode_state              !== undefined) next.stage          = p.gcode_state;
     if (p.mc_percent               !== undefined) next.progress       = p.mc_percent;
@@ -141,6 +146,14 @@ function parseMessage(serial, payload) {
     if (p.subtask_name             !== undefined) next.job_name       = p.subtask_name;
     if (p.gcode_file               !== undefined) next.gcode_file     = p.gcode_file;
     if (p.task_id                  !== undefined) next.task_id        = p.task_id;
+    if (p.subtask_id               !== undefined) next.subtask_id     = p.subtask_id;
+    // A new run starts: the task/subtask ids kept from the previous run are
+    // cached values, not this run's identity. Drop them until the printer
+    // reports them again (ongoing-print refuses runs without an identity).
+    if (p.gcode_state === 'RUNNING' && prev.stage && prev.stage !== 'RUNNING') {
+      if (p.task_id === undefined) delete next.task_id;
+      if (p.subtask_id === undefined) delete next.subtask_id;
+    }
 
     // Multi-color / AMS info — only update when the field is present
     if (p.ams !== undefined || p.vt_tray !== undefined) {

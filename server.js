@@ -237,7 +237,7 @@ function tryRealign(printer, job, remainingMins, { snapStart = false } = {}) {
 // Broadcast every live-status update to SSE clients.
 // brandKey is namespaced: "bambulab:01P00A123456789"
 brands.onUpdate((brandKey, status) => {
-  const data = `data: ${JSON.stringify({ [brandKey]: status })}\n\n`;
+  const data = `data: ${JSON.stringify({ [brandKey]: ongoingPrint.withEligibility(status, new Date()) })}\n\n`;
   sseClients.forEach(res => res.write(data));
 
   const serial = brandKey.includes(':') ? brandKey.split(':')[1] : null;
@@ -428,7 +428,8 @@ app.get('/api/printers/status/stream', (req, res) => {
   res.flushHeaders();
 
   // Send current snapshot immediately (keys are "brand:printerKey")
-  const snapshot = brands.getAllStatuses();
+  const snapshot = Object.fromEntries(Object.entries(brands.getAllStatuses())
+    .map(([k, s]) => [k, ongoingPrint.withEligibility(s, new Date())]));
   if (Object.keys(snapshot).length > 0) {
     res.write(`data: ${JSON.stringify(snapshot)}\n\n`);
   }
@@ -785,8 +786,10 @@ function parseOngoingBody(b) {
     if (b[f] !== undefined && b[f] !== null && typeof b[f] !== 'string') return { error: `${f} must be a string` };
   }
   let items = null;
-  if (b.items !== undefined && b.items !== null && b.items !== '') {
-    const n = typeof b.items === 'number' ? b.items : (typeof b.items === 'string' ? Number(b.items) : NaN);
+  // Blank (empty / whitespace-only) string = not provided, like null.
+  const rawItems = typeof b.items === 'string' ? b.items.trim() : b.items;
+  if (rawItems !== undefined && rawItems !== null && rawItems !== '') {
+    const n = typeof rawItems === 'number' ? rawItems : (typeof rawItems === 'string' ? Number(rawItems) : NaN);
     if (!Number.isInteger(n) || n < 0) return { error: 'items must be a non-negative integer' };
     items = n;
   }

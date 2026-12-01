@@ -182,8 +182,10 @@ function printerDetailHtml(s, printer) {
     if (linkedJob) {
       const label = linkedJob.orderNr ? `#${linkedJob.orderNr} — ${linkedJob.name}` : linkedJob.name;
       html += `<div class="spopup-linked-job" data-job-id="${linkedJob.id}" title="Go to job">🔗 ${escHtml(label)}</div>`;
-    } else if (s.stage === 'RUNNING' && s.remaining > 0 && !(s.progress >= 100) && Date.now() - Date.parse(s.updated_at) <= 120000) {
+    } else if (s.canCreateJob === true) {
       // Printing with NO linked job: offer to create one from the live print.
+      // Eligibility (fresh timing, stable run id, ETA sane) is decided by the
+      // server (ongoing-print.js) — the browser clock is never consulted.
       html += `<button type="button" class="btn btn-primary btn-sm spopup-create-job" data-printer-id="${printer.id}" title="Create a job from this ongoing print and link it to the printer">＋ Create job from this print</button>`;
     }
   }
