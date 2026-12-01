@@ -123,7 +123,7 @@ const ACTIVE_STAGES = new Set(['PREPARE', 'RUNNING']);
 // reads that describes ONE print run. All are dropped at every run boundary
 // (the boundary frame's own fields are applied afterwards). Everything else in
 // the cache is printer-scoped (stage, temperatures, AMS slots, updated_at) or
-// boundary bookkeeping (run_gen, last_stable_task_id, run_open); a frame test
+// boundary bookkeeping (run_gen, last_stable_task_id, pending_boundary, carry_task_id); a frame test
 // pins that every field ongoing-print.js reads is in one of the groups.
 const RUN_SCOPED_FIELDS = [
   'task_id', 'subtask_id',      // identity
@@ -156,32 +156,59 @@ function parseMessage(serial, payload) {
 
     // Run boundary (ongoing-print identity + timing, see ongoing-print.js).
     // A new run starts only when
-    //  (a) a stable task_id differs from the LAST STABLE one (an invalid id,
-    //      0 / blank, never overwrites it: task 1 -> '0' -> task 2 is a
-    //      boundary), or
-    //  (b) the printer leaves a terminal stage (FINISH / FAILED / IDLE) for an
-    //      active one, unless an ID boundary already opened the run since the
-    //      terminal stage was entered (split frames: FINISH, task 2 + ETA,
-    //      PREPARE must reset once, not twice).
+    // TRANSITION TABLE. Bookkeeping per printer (cache fields):
+    //   L = last_stable_task_id   P = pending_boundary (latch)
+    //   C = carry_task_id (stale-id allowance)   G = run_gen   stage
+    // Per frame, in this order (T = stable id in the frame, null if absent /
+    // 0 / blank; "entering terminal" = frame stage FINISH|FAILED|IDLE while the
+    // cached stage is not terminal):
+    //  1. entering terminal         -> P = true, C = null
+    //  2. id boundary  = T != null && L != null && T != L && C == null
+    //  3. stage bound. = P && frame stage in {PREPARE, RUNNING}
+    //  4. boundary (2 or 3)         -> G += 1, drop RUN_SCOPED_FIELDS, L = null,
+    //                                  P = false;  C = (3 && T == old L) ? T : null
+    //  5. else T != null            -> C = null   (allowance spent by any stable id)
+    //  6. T != null                 -> L = T
+    // state                       frame                         effect
+    // --------------------------  ----------------------------  -----------------------
+    // any                         terminal stage (from non-term) P=1 C=0 (no bump)
+    // P=1, any stage incl. PAUSE  PAUSE / stage-less / temps     latch survives, no bump
+    // P=1                         PREPARE|RUNNING (T any)        BOUNDARY, P=0; C=T if T==old L
+    // P=1                         T != L (even while PAUSE)      BOUNDARY, P=0 (no 2nd reset)
+    // P=0                         PAUSE <-> RUNNING / PREPARE    nothing
+    // C set                       T == L or T != L (first stable) adopt T, C=0, NO bump
+    // C set                       invalid id (0 / blank)         nothing (C stays)
+    // C=0, L set                  T != L                         BOUNDARY
+    // L null                      T                              adopt, no bump
+    // Why C: the PREPARE frame after a finished print still repeats the previous
+    // run's task_id; the real id of the new run follows in a later frame. That
+    // later id (same or different) must not be a second boundary, so the new
+    // run's ETA/progress survive. Spent by the first stable id after the boundary.
+    // Why P: a terminal stage must stay "owed" across PAUSE / stage-less frames
+    // until the run actually starts (FINISH -> PAUSE -> RUNNING).
     // PAUSE <-> RUNNING and a late subtask_id are never boundaries. Each
     // boundary bumps the monotonic run_gen (part of the POST token), drops
     // every RUN_SCOPED_FIELDS value; this frame's own fields apply below.
     const newTask = stableTaskId(p.task_id);
     const lastStable = prev.last_stable_task_id ?? null;
-    const idBoundary = newTask !== null && lastStable !== null && newTask !== lastStable;
     const enteringTerminal = TERMINAL_STAGES.has(p.gcode_state) && !TERMINAL_STAGES.has(prev.stage);
-    // Run already opened since the terminal stage (cleared on entering one).
-    const runOpen = enteringTerminal ? false : !!prev.run_open;
-    const stageBoundary = TERMINAL_STAGES.has(prev.stage) && ACTIVE_STAGES.has(p.gcode_state) && !runOpen;
+    let pending = !!prev.pending_boundary || enteringTerminal;
+    let carry = enteringTerminal ? null : (prev.carry_task_id ?? null);
+    const idBoundary = newTask !== null && lastStable !== null && newTask !== lastStable && carry === null;
+    const stageBoundary = pending && ACTIVE_STAGES.has(p.gcode_state);
     const newRun = idBoundary || stageBoundary;
     next.run_gen = prev.run_gen || 0;
-    next.run_open = runOpen;
     if (newRun) {
       for (const k of RUN_SCOPED_FIELDS) delete next[k];
       delete next.last_stable_task_id;   // re-adopted below from this frame, if stable
       next.run_gen += 1;
-      next.run_open = true;
+      pending = false;
+      carry = (stageBoundary && newTask !== null && newTask === lastStable) ? newTask : null;
+    } else if (newTask !== null) {
+      carry = null;
     }
+    next.pending_boundary = pending;
+    next.carry_task_id = carry;
     if (newTask !== null) next.last_stable_task_id = newTask;
     // Stamp for the ETA only: updated_at is refreshed by every frame
     // (temperatures, AMS, ...), so it cannot tell whether the ETA is current.
