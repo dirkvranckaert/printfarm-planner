@@ -448,6 +448,7 @@ function connectSSE() {
         if (next && typeof next === 'object' && next.stage !== undefined) stagePresent = true;
       }
       Object.assign(printerStatus, updates);
+      if (stagePresent) pendingPrintLink?.();
       renderTopbarStatus();
       if (stagePresent) renderCalendar().then(refreshStatusOverviewIfOpen);
     } catch (_) {}
@@ -1133,6 +1134,7 @@ async function renderCalendar() {
 
   // Clear mobile printer switcher when not in day view
   if (view !== 'day') document.getElementById('mobile-printer-switcher').innerHTML = '';
+  pendingPrintLink?.();
 
   // Day-view scroll preservation lives entirely inside renderDay() — it
   // captures prevScrollTop right before the innerHTML swap and restores it
@@ -2036,13 +2038,13 @@ async function openJobInSlicer(jobId, plainDownload) {
   if (!plainDownload) offerPrintLink(jobId);
 }
 
+let pendingPrintLink = null;
+
 function printerForPrintLink(job) {
   if (!job || job.queued || job.linked_printer_id != null
       || job.status === 'Printing' || job.status === 'Paused') return null;
   const printer = printers.find(p => p.id === job.printerId);
-  if (!printer) return null;
-  const stage = getPrinterLiveStatus(printer)?.stage;
-  if (stage !== 'IDLE' && stage !== 'FINISH') return null;
+  if (!printer || !printerStatusKey(printer)) return null;
   if (jobLinkMenuState(job)?.action !== 'prelink') return null;
   if (Object.values(jobsCache).some(j =>
     j.linked_printer_id === printer.id && LINK_ACTIVE_STATUSES.has(j.status))) return null;
@@ -2058,24 +2060,41 @@ function focusPrintButton(jobId) {
 function offerPrintLink(jobId) {
   const job = jobsCache[jobId];
   const printer = printerForPrintLink(job);
-  if (!printer) return;
+  const stage = printer && getPrinterLiveStatus(printer)?.stage;
+  if (stage !== 'IDLE' && stage !== 'FINISH') return;
   const modal = document.getElementById('print-link-modal');
-  if (!modal.classList.contains('hidden')) return;
+  if (modal.open) return;
   modal.dataset.jobId = jobId;
   document.getElementById('print-link-message').textContent =
     `Link “${job.name}” when ${printer.name} starts its next print?`;
   const confirm = document.getElementById('print-link-confirm');
-  confirm.onclick = async function confirmPrintLink() {
-    while (pageRefresh) await pageRefresh;
-    if (confirm.onclick !== confirmPrintLink || modal.classList.contains('hidden')) return;
-    const currentPrinter = printers.find(p => p.id === printer.id);
-    if (currentPrinter && !getPrinterLiveStatus(currentPrinter)?.stage) return;
-    const eligible = printerForPrintLink(jobsCache[jobId])?.id === printer.id;
+  function resolvePrintLink() {
+    if (pageRefresh) return;
+    const currentPrinter = printerForPrintLink(jobsCache[jobId]);
+    const samePrinter = currentPrinter?.id === printer.id;
+    const currentStage = samePrinter && getPrinterLiveStatus(currentPrinter)?.stage;
+    if (samePrinter && !currentStage) return;
+    // Closing consumes the intent before any asynchronous PATCH or re-render.
     closeModal(modal.id);
-    if (eligible && await applyLinkAction(jobId, 'prelink', { silentIneligible: true })) await renderCalendar();
+    if (samePrinter && (currentStage === 'IDLE' || currentStage === 'FINISH')) {
+      applyLinkAction(jobId, 'prelink', { silentIneligible: true })
+        .then(linked => { if (linked) return renderCalendar(); })
+        .catch(console.error);
+    }
+  }
+  confirm.disabled = false;
+  confirm.textContent = 'Link job';
+  confirm.onclick = () => {
+    if (pendingPrintLink) return;
+    pendingPrintLink = resolvePrintLink;
+    resolvePrintLink();
+    if (pendingPrintLink) {
+      document.getElementById('print-link-cancel').focus();
+      confirm.disabled = true;
+      confirm.textContent = 'Waiting for printer…';
+    }
   };
-  modal.classList.remove('hidden');
-  document.getElementById('print-link-cancel').focus();
+  modal.showModal();
 }
 
 function attachDayEvents() {
@@ -4366,11 +4385,14 @@ async function importData(file) {
 // =============================================================================
 function closeModal(id) {
   const modal = document.getElementById(id);
-  modal.classList.add('hidden');
   if (id === 'print-link-modal') {
+    pendingPrintLink = null;
     document.getElementById('print-link-confirm').onclick = null;
+    modal.close();
     focusPrintButton(modal.dataset.jobId);
+    return;
   }
+  modal.classList.add('hidden');
   // Every dismissal (X, Close, backdrop, programmatic) invalidates the modal's
   // in-flight GETs, so a late response can neither repaint nor re-show it.
   if (id === 'projects-modal') _plSeq++;
@@ -4983,7 +5005,10 @@ function setupListeners() {
   // Refresh all data when the tab comes back to the foreground
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && !pageRefresh) {
-      pageRefresh = onPageVisible().catch(console.error).finally(() => { pageRefresh = null; });
+      pageRefresh = onPageVisible().catch(console.error).finally(() => {
+        pageRefresh = null;
+        pendingPrintLink?.();
+      });
     }
   });
 
@@ -5332,20 +5357,14 @@ function setupListeners() {
     })
   );
 
+  const printLinkModal = document.getElementById('print-link-modal');
+  printLinkModal.addEventListener('cancel', e => {
+    e.preventDefault();
+    closeModal(printLinkModal.id);
+  });
   document.addEventListener('keydown', e => {
-    const printLinkModal = document.getElementById('print-link-modal');
-    if (e.key === 'Tab' && !printLinkModal.classList.contains('hidden')) {
-      const cancel = document.getElementById('print-link-cancel');
-      const confirm = document.getElementById('print-link-confirm');
-      if (document.activeElement === (e.shiftKey ? cancel : confirm)
-          || !printLinkModal.contains(document.activeElement)) {
-        e.preventDefault();
-        (e.shiftKey ? confirm : cancel).focus();
-      }
-      return;
-    }
     // Escape closes any open modal or context menu.
-    if (e.key !== 'Escape') return;
+    if (e.key !== 'Escape' || printLinkModal.open) return;
     // Lightbox sits on top of the job modal — dismiss it first, leave the modal open.
     const lb = document.getElementById('img-lightbox');
     if (lb && lb.style.display !== 'none') { closeImgLightbox(); return; }
@@ -5353,7 +5372,7 @@ function setupListeners() {
     if (!document.getElementById('pushback-modal').classList.contains('hidden')) closePushBackModal();
     if (!document.getElementById('pullforward-modal').classList.contains('hidden')) closePullForwardModal();
     if (!document.getElementById('reshove-modal').classList.contains('hidden')) closeReshoveModal(false);
-    ['job-modal', 'printers-modal', 'printer-dialog', 'closures-modal', 'settings-modal', 'status-overview-modal', 'print-link-modal'].forEach(id => {
+    ['job-modal', 'printers-modal', 'printer-dialog', 'closures-modal', 'settings-modal', 'status-overview-modal'].forEach(id => {
       if (!document.getElementById(id).classList.contains('hidden')) closeModal(id);
     });
   });

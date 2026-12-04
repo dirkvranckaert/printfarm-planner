@@ -140,6 +140,9 @@ describe('Print offers to link on the next printer start', () => {
   async function pressPrint({ stage = 'IDLE', jobFields, otherJob, altKey } = {}) {
     const printedJob = { ...job, ...jobFields };
     const T = boot(otherJob ? [printedJob, otherJob] : [printedJob], [printer]);
+    // jsdom has no modal top layer. Playwright covers native focus and keyboard behavior.
+    dialog().showModal = function () { this.open = true; this.querySelector('[autofocus]').focus(); };
+    dialog().close = function () { this.open = false; };
     const addListener = jest.spyOn(document, 'addEventListener');
     T.setupListeners();
     documentListeners = addListener.mock.calls;
@@ -156,12 +159,12 @@ describe('Print offers to link on the next printer start', () => {
   test('continues Print immediately and arms only after confirmation', async () => {
     await pressPrint();
     expect(download).toHaveBeenCalledTimes(1);
-    expect(dialog().classList.contains('hidden')).toBe(false);
+    expect(dialog().open).toBe(true);
     expect(dialog().textContent).toContain('Link “Cube v2” when Test printer starts its next print?');
     expect(patches()).toEqual([]);
     const originalPrintButton = printButton();
     confirm().click();
-    expect(dialog().classList.contains('hidden')).toBe(true);
+    expect(dialog().open).toBe(false);
     expect(patches()).toEqual([['/api/jobs/1', expect.objectContaining({
       body: JSON.stringify({ linked_printer_id: 5, status: 'Awaiting Printer' }),
     })]]);
@@ -172,9 +175,9 @@ describe('Print offers to link on the next printer start', () => {
 
   test('Cancel closes the prompt and leaves the job unarmed', async () => {
     await pressPrint();
-    expect(dialog().classList.contains('hidden')).toBe(false);
+    expect(dialog().open).toBe(true);
     cancel().click();
-    expect(dialog().classList.contains('hidden')).toBe(true);
+    expect(dialog().open).toBe(false);
     expect(download).toHaveBeenCalledTimes(1);
     expect(patches()).toEqual([]);
   });
@@ -194,39 +197,90 @@ describe('Print offers to link on the next printer start', () => {
   ])('%s keeps Print silent about linking', async (_label, options) => {
     await pressPrint(options);
     expect(download).toHaveBeenCalledTimes(1);
-    expect(dialog().classList.contains('hidden')).toBe(true);
+    expect(dialog().open).toBe(false);
     expect(patches()).toEqual([]);
     expect(window.alert).not.toHaveBeenCalled();
   });
 
   test('printer starts while the dialog is open', async () => {
     const T = await pressPrint();
-    expect(dialog().classList.contains('hidden')).toBe(false);
+    expect(dialog().open).toBe(true);
     T.setPrinterStage('RUNNING');
     document.getElementById('print-link-confirm').click();
     expect(patches()).toEqual([]);
     expect(T.jobLinkMenuState(job)?.action).toBe('link');
   });
 
-  test.each(['IDLE', 'RUNNING'])('foreground refresh rechecks fresh %s telemetry', async stage => {
-    const T = await pressPrint();
+  function startForegroundRefresh(T) {
     T.connectSSE();
-    const originalPrintButton = printButton();
     jest.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
     document.dispatchEvent(new Event('visibilitychange'));
-    confirm().click();
-    await T.waitForPageRefresh();
-    await flush();
-    expect(dialog().classList.contains('hidden')).toBe(false);
-    expect(printButton()).not.toBe(originalPrintButton);
-    expect(patches()).toEqual([]);
     expect(streams).toHaveLength(2);
+    return T.waitForPageRefresh();
+  }
+
+  function sendStage(stage) {
     streams[1].onmessage({ data: JSON.stringify({ 'bambulab:test': { stage } }) });
+  }
+
+  test.each(['IDLE', 'FINISH', 'RUNNING'])('first Confirm survives REST completion until fresh %s telemetry', async stage => {
+    const T = await pressPrint();
+    const originalPrintButton = printButton();
+    await startForegroundRefresh(T);
+    expect(printButton()).not.toBe(originalPrintButton);
     confirm().click();
+    confirm().click();
+    expect(dialog().open).toBe(true);
+    expect(confirm().disabled).toBe(true);
+    expect(patches()).toEqual([]);
+    sendStage(stage);
+    sendStage('IDLE');
     await flush();
-    expect(dialog().classList.contains('hidden')).toBe(true);
-    expect(patches()).toHaveLength(stage === 'IDLE' ? 1 : 0);
+    expect(dialog().open).toBe(false);
+    expect(patches()).toHaveLength(stage === 'RUNNING' ? 0 : 1);
     expect(document.activeElement).toBe(printButton());
+    expect(window.alert).not.toHaveBeenCalled();
+  });
+
+  test('Confirm during REST refresh waits for refreshed guards even if SSE arrives first', async () => {
+    const T = await pressPrint();
+    const refresh = startForegroundRefresh(T);
+    confirm().click();
+    sendStage('IDLE');
+    expect(patches()).toEqual([]);
+    await refresh;
+    await flush();
+    expect(dialog().open).toBe(false);
+    expect(patches()).toHaveLength(1);
+  });
+
+  test.each(['during REST refresh', 'after REST refresh'])('Cancel %s drops intent before eligible telemetry', async timing => {
+    const T = await pressPrint();
+    const refresh = startForegroundRefresh(T);
+    if (timing === 'after REST refresh') await refresh;
+    confirm().click();
+    expect(dialog().open).toBe(true);
+    cancel().click();
+    sendStage('IDLE');
+    await refresh;
+    await flush();
+    expect(dialog().open).toBe(false);
+    expect(patches()).toEqual([]);
+    expect(document.activeElement).toBe(printButton());
+    expect(window.alert).not.toHaveBeenCalled();
+  });
+
+  test('refreshed occupancy drops Confirm before replacement telemetry arrives', async () => {
+    const competingJob = { ...JOBS[1] };
+    const T = await pressPrint({ otherJob: competingJob });
+    const refresh = startForegroundRefresh(T);
+    confirm().click();
+    Object.assign(competingJob, { status: 'Awaiting Printer', linked_printer_id: printer.id });
+    await refresh;
+    expect(dialog().open).toBe(false);
+    sendStage('IDLE');
+    await flush();
+    expect(patches()).toEqual([]);
     expect(window.alert).not.toHaveBeenCalled();
   });
 
@@ -236,7 +290,7 @@ describe('Print offers to link on the next printer start', () => {
     patchResponse = { ok: false, status, text: async () => JSON.stringify({ error }) };
     confirm().click();
     await flush();
-    expect(dialog().classList.contains('hidden')).toBe(true);
+    expect(dialog().open).toBe(false);
     expect(patches()).toHaveLength(1);
     expect(window.alert).not.toHaveBeenCalled();
 
@@ -254,33 +308,20 @@ describe('Print offers to link on the next printer start', () => {
 
   test.each(['Post Printing', 'Done'])('stale %s link does not block the prompt', async status => {
     await pressPrint({ otherJob: { ...JOBS[1], linked_printer_id: 5, status } });
-    expect(dialog().classList.contains('hidden')).toBe(false);
-  });
-
-  test('Tab wraps in both directions inside the prompt', async () => {
-    await pressPrint();
-    expect(document.activeElement).toBe(cancel());
-    expect(cancel().dispatchEvent(new KeyboardEvent('keydown', {
-      key: 'Tab', shiftKey: true, bubbles: true, cancelable: true,
-    }))).toBe(false);
-    expect(document.activeElement).toBe(confirm());
-    expect(confirm().dispatchEvent(new KeyboardEvent('keydown', {
-      key: 'Tab', bubbles: true, cancelable: true,
-    }))).toBe(false);
-    expect(document.activeElement).toBe(cancel());
+    expect(dialog().open).toBe(true);
   });
 
   test.each([
     ['Cancel', () => cancel().click()],
     ['backdrop', () => dialog().click()],
-    ['Escape', () => cancel().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))],
+    ['Escape', () => dialog().dispatchEvent(new Event('cancel', { cancelable: true }))],
   ])('%s restores focus to the replacement Print button', async (_label, dismiss) => {
     const T = await pressPrint();
     const originalPrintButton = printButton();
     await T.renderDay();
     expect(printButton()).not.toBe(originalPrintButton);
     dismiss();
-    expect(dialog().classList.contains('hidden')).toBe(true);
+    expect(dialog().open).toBe(false);
     expect(document.activeElement).toBe(printButton());
     expect(patches()).toEqual([]);
   });

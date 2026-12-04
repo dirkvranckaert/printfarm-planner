@@ -702,20 +702,20 @@
     </div>
   </div>
 
-  <div id="print-link-modal" class="modal-overlay hidden">
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="print-link-title" aria-describedby="print-link-message">
+  <dialog id="print-link-modal" class="modal-overlay" aria-labelledby="print-link-title" aria-describedby="print-link-message">
+    <div class="modal">
       <div class="modal-header">
         <h2 id="print-link-title">Link when printer starts</h2>
       </div>
       <div class="modal-body" id="print-link-message"></div>
       <div class="modal-footer">
         <div class="modal-footer-right">
-          <button type="button" class="btn btn-secondary" id="print-link-cancel" data-close="print-link-modal">Cancel</button>
+          <button type="button" class="btn btn-secondary" id="print-link-cancel" data-close="print-link-modal" autofocus>Cancel</button>
           <button type="button" class="btn btn-primary" id="print-link-confirm">Link job</button>
         </div>
       </div>
     </div>
-  </div>
+  </dialog>
 
   <!-- Bottom sheet (mobile context menu) -->
   <div id="bottom-sheet-overlay" class="bottom-sheet-overlay"></div>
