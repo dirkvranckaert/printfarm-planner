@@ -26,19 +26,22 @@ const JOBS = [
 let slicerLinkResponse;
 const fetchCalls = [];
 
-function boot() {
+function boot(jobs = JOBS) {
   document.open(); document.write(HTML); document.close();
   window.fetch = (url, opts) => {
     fetchCalls.push([url, opts]);
     if (/\/slicer-link$/.test(url)) return Promise.resolve(slicerLinkResponse);
-    return Promise.resolve({ ok: true, status: 200, text: async () => '', json: async () => (url === '/api/jobs' ? JOBS : null) });
+    const data = { '/api/jobs': jobs, '/api/closures': [] };
+    return Promise.resolve({ ok: true, status: 200, text: async () => '', json: async () => data[url] ?? null });
   };
   window.matchMedia = () => ({ matches: false, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} });
   window.requestAnimationFrame = cb => setTimeout(cb, 0);
   window.EventSource = class { close() {} addEventListener() {} };
+  window.countAttentionJobs = require('../public/statusCount');
   window.eval(APP + `
     ;window.__T__ = {
-      renderDay, jobDownloadLink, slicerHref, openJobInSlicer,
+      renderDay, jobDownloadLink, slicerHref, setupListeners, jobLinkMenuState,
+      setPrinterStage(stage){ printerStatus['bambulab:test'] = { stage }; },
       setEnv(o){ if(o.printers) printers = o.printers; if(o.navDate) navDate = o.navDate; },
       setOpenRecorder(fn){ openJobModal = fn; },
       neutralize(){
@@ -93,6 +96,87 @@ describe('jobDownloadLink', () => {
     const rule = /\.job-dl\s*\{([^}]*)\}/.exec(CSS)[1];
     expect(rule).toMatch(/width:\s*28px/);
     expect(rule).toMatch(/height:\s*28px/);
+  });
+});
+
+describe('Print offers to link on the next printer start', () => {
+  const printer = { id: 5, name: 'Test printer', color: '#0088cc', favourite: 1, brand: 'bambulab', bambu_serial: 'test' };
+  const job = JOBS[0];
+  const dialog = () => document.getElementById('print-link-modal');
+  const patches = () => fetchCalls.filter(([, opts]) => opts.method === 'PATCH');
+  let download;
+
+  beforeEach(() => {
+    fetchCalls.length = 0;
+    jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-07-29T09:00:00Z'));
+    download = jest.spyOn(window.HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    jest.spyOn(window, 'alert').mockImplementation(() => {});
+    slicerLinkResponse = { ok: true, status: 200, json: async () => ({ slicer: null, path: '/api/dl/signed/cube.3mf', filename: 'cube.3mf' }) };
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  async function pressPrint({ stage = 'IDLE', jobFields, otherJob, altKey } = {}) {
+    const printedJob = { ...job, ...jobFields };
+    const T = boot(otherJob ? [printedJob, otherJob] : [printedJob]);
+    T.setupListeners();
+    T.setEnv({ printers: [printer] });
+    T.setPrinterStage(stage);
+    await T.renderDay();
+    document.querySelector('.job-dl[data-job-id="1"]').dispatchEvent(new MouseEvent('click', { bubbles: true, altKey }));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    return T;
+  }
+
+  test('continues Print immediately and arms only after confirmation', async () => {
+    await pressPrint();
+    expect(download).toHaveBeenCalledTimes(1);
+    expect(dialog().classList.contains('hidden')).toBe(false);
+    expect(dialog().textContent).toContain('Link “Cube v2” when Test printer starts its next print?');
+    expect(patches()).toEqual([]);
+    document.getElementById('print-link-confirm').click();
+    expect(dialog().classList.contains('hidden')).toBe(true);
+    expect(patches()).toEqual([['/api/jobs/1', expect.objectContaining({
+      body: JSON.stringify({ linked_printer_id: 5, status: 'Awaiting Printer' }),
+    })]]);
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+
+  test('Cancel closes the prompt and leaves the job unarmed', async () => {
+    await pressPrint();
+    expect(dialog().classList.contains('hidden')).toBe(false);
+    document.getElementById('print-link-cancel').click();
+    expect(dialog().classList.contains('hidden')).toBe(true);
+    expect(download).toHaveBeenCalledTimes(1);
+    expect(patches()).toEqual([]);
+  });
+
+  test.each([
+    ['printer running', { stage: 'RUNNING' }],
+    ['printer paused', { stage: 'PAUSE' }],
+    ['printer preparing a print', { stage: 'PREPARE' }],
+    ['no known printer stage', { stage: null }],
+    ['job already printing', { jobFields: { status: 'Printing' } }],
+    ['job already linked', { jobFields: { linked_printer_id: 5 } }],
+    ['job already awaiting printer', { jobFields: { status: 'Awaiting Printer' } }],
+    ['another pending link', { otherJob: { ...JOBS[1], linked_printer_id: 5, status: 'Awaiting Printer' } }],
+    ['another active link', { otherJob: { ...JOBS[1], linked_printer_id: 5, status: 'Paused' } }],
+    ['start outside link window', { jobFields: { start: '2026-07-27T08:00:00.000Z' } }],
+    ['Alt-click download', { altKey: true }],
+  ])('%s keeps Print silent about linking', async (_label, options) => {
+    await pressPrint(options);
+    expect(download).toHaveBeenCalledTimes(1);
+    expect(dialog().classList.contains('hidden')).toBe(true);
+    expect(patches()).toEqual([]);
+    expect(window.alert).not.toHaveBeenCalled();
+  });
+
+  test('printer starts while the dialog is open', async () => {
+    const T = await pressPrint();
+    expect(dialog().classList.contains('hidden')).toBe(false);
+    T.setPrinterStage('RUNNING');
+    document.getElementById('print-link-confirm').click();
+    expect(patches()).toEqual([]);
+    expect(T.jobLinkMenuState(job)?.action).toBe('link');
   });
 });
 

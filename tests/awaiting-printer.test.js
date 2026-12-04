@@ -325,7 +325,7 @@ describe('PATCH /api/jobs/:id — "Link when printer starts" entry (real route)'
       .run(printerId, 'Job', iso(startMs), iso(startMs + 3_600_000), 'Planned').lastInsertRowid;
   }
 
-  test('in-window job enters Awaiting Printer and links to its printer', async () => {
+  test('confirmed pending link enters Awaiting Printer and starts on RUNNING', async () => {
     const id = insertJob(Date.now() + 15 * 60 * 1000);
     const res = await request(server).patch(`/api/jobs/${id}`).set('Cookie', authCookie)
       .send({ status: STATUS, linked_printer_id: printerId });
@@ -333,6 +333,9 @@ describe('PATCH /api/jobs/:id — "Link when printer starts" entry (real route)'
     const job = appDb.prepare('SELECT * FROM jobs WHERE id=?').get(id);
     expect(job.status).toBe(STATUS);
     expect(job.linked_printer_id).toBe(printerId);
+
+    linkTransition.applyRunningTransition({ db: appDb, printerId, now: new Date() });
+    expect(getJob(appDb, id)).toMatchObject({ status: 'Printing', linked_printer_id: printerId });
   });
 
   test('job scheduled beyond the window ahead is rejected (400) and left unchanged', async () => {

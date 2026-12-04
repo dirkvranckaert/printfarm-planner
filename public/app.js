@@ -2023,11 +2023,45 @@ async function openJobInSlicer(jobId, plainDownload) {
     const url = location.origin + d.path;
     const isMac = /Mac/i.test(navigator.platform || '') && !/iPhone|iPad/i.test(navigator.userAgent || '');
     const href = plainDownload ? null : slicerHref(d.slicer, url, isMac);
-    if (href) { location.href = href; return; }
-    const a = document.createElement('a');
-    a.href = url; a.download = d.filename;
-    document.body.appendChild(a); a.click(); a.remove();
-  } catch (err) { alert('Could not open 3MF: ' + err.message); }
+    if (href) {
+      location.href = href;
+    } else {
+      const a = document.createElement('a');
+      a.href = url; a.download = d.filename;
+      document.body.appendChild(a); a.click(); a.remove();
+    }
+  } catch (err) { alert('Could not open 3MF: ' + err.message); return; }
+  if (!plainDownload) offerPrintLink(jobId);
+}
+
+function printerForPrintLink(job) {
+  if (!job || job.queued || job.linked_printer_id != null
+      || job.status === 'Printing' || job.status === 'Paused') return null;
+  const printer = printers.find(p => p.id === job.printerId);
+  if (!printer) return null;
+  const stage = getPrinterLiveStatus(printer)?.stage;
+  if (stage !== 'IDLE' && stage !== 'FINISH') return null;
+  if (jobLinkMenuState(job)?.action !== 'prelink') return null;
+  if (Object.values(jobsCache).some(j => j.linked_printer_id === printer.id)) return null;
+  return printer;
+}
+
+function offerPrintLink(jobId) {
+  const job = jobsCache[jobId];
+  const printer = printerForPrintLink(job);
+  if (!printer) return;
+  const modal = document.getElementById('print-link-modal');
+  if (!modal.classList.contains('hidden')) return;
+  document.getElementById('print-link-message').textContent =
+    `Link “${job.name}” when ${printer.name} starts its next print?`;
+  document.getElementById('print-link-confirm').onclick = async () => {
+    if (modal.classList.contains('hidden')) return;
+    closeModal(modal.id);
+    if (printerForPrintLink(jobsCache[jobId])?.id !== printer.id) return;
+    if (await applyLinkAction(jobId, 'prelink')) await renderCalendar();
+  };
+  modal.classList.remove('hidden');
+  document.getElementById('print-link-cancel').focus();
 }
 
 function attachDayEvents() {
@@ -5288,7 +5322,7 @@ function setupListeners() {
     if (!document.getElementById('pushback-modal').classList.contains('hidden')) closePushBackModal();
     if (!document.getElementById('pullforward-modal').classList.contains('hidden')) closePullForwardModal();
     if (!document.getElementById('reshove-modal').classList.contains('hidden')) closeReshoveModal(false);
-    ['job-modal', 'printers-modal', 'printer-dialog', 'closures-modal', 'settings-modal', 'status-overview-modal'].forEach(id => {
+    ['job-modal', 'printers-modal', 'printer-dialog', 'closures-modal', 'settings-modal', 'status-overview-modal', 'print-link-modal'].forEach(id => {
       if (!document.getElementById(id).classList.contains('hidden')) closeModal(id);
     });
   });
