@@ -76,7 +76,7 @@ async function api(method, path, body) {
   });
   if (res.status === 401) { location.href = '/login'; return; }
   if (res.status === 404) return null;
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw Object.assign(new Error(await res.text()), { status: res.status });
   return method === 'DELETE' ? null : res.json();
 }
 
@@ -410,6 +410,7 @@ let isTouchDevice = false;      // set on first touch event
 let pendingScrollToNow = false; // when true, the next renderDay centres on now
 
 let sseSource = null;            // EventSource for live printer status
+let pageRefresh = null;
 let sseRetryTimer = null;        // setTimeout handle for SSE reconnect
 
 // =============================================================================
@@ -465,14 +466,12 @@ function connectSSE() {
 // Re-fetch all data and reconnect SSE when the tab becomes visible again.
 // Handles the case where the browser put the SSE stream to sleep in the background.
 async function onPageVisible() {
+  // A new stream sends a snapshot even when no printer stage has changed.
+  printerStatus = {};
+  connectSSE();
   printers = await api('GET', '/api/printers').catch(() => printers);
   await renderCalendar();
   renderTopbarStatus();
-  // Reset the cached per-printer status map so the first SSE frame after
-  // reconnect seeds fresh — prevents stale PAUSE stages from masking a
-  // RUNNING transition that happened while the tab was backgrounded.
-  printerStatus = {};
-  if (!sseSource || sseSource.readyState === EventSource.CLOSED) connectSSE();
 }
 
 async function init() {
@@ -1631,6 +1630,7 @@ async function renderDay() {
   // scrollToNow may have applied a centred position during our /api/jobs
   // await, and we want to preserve whatever the user's currently looking at.
   const prevScrollTop = document.getElementById('day-scroll')?.scrollTop ?? 0;
+  const focusedPrintJob = document.activeElement?.closest('.job-dl')?.dataset.jobId;
 
   container.innerHTML = h;
   syncDayHeaderScrollbar();
@@ -1645,6 +1645,7 @@ async function renderDay() {
     if (Math.abs(ideal - PX_PER_MIN) > 0.02) {
       dayScaleCorrecting = true;
       try { await renderDay(); } finally { dayScaleCorrecting = false; }
+      if (focusedPrintJob && document.activeElement === document.body) focusPrintButton(focusedPrintJob);
       return;
     }
   }
@@ -1674,6 +1675,7 @@ async function renderDay() {
   renderMobilePrinterSwitcher(visiblePrinters);
 
   attachDayEvents();
+  if (focusedPrintJob) focusPrintButton(focusedPrintJob);
 }
 
 // Snap a MINUTE offset to the nearest 15-min boundary. Callers convert pixels
@@ -2042,8 +2044,15 @@ function printerForPrintLink(job) {
   const stage = getPrinterLiveStatus(printer)?.stage;
   if (stage !== 'IDLE' && stage !== 'FINISH') return null;
   if (jobLinkMenuState(job)?.action !== 'prelink') return null;
-  if (Object.values(jobsCache).some(j => j.linked_printer_id === printer.id)) return null;
+  if (Object.values(jobsCache).some(j =>
+    j.linked_printer_id === printer.id && LINK_ACTIVE_STATUSES.has(j.status))) return null;
   return printer;
+}
+
+function focusPrintButton(jobId) {
+  const button = document.querySelector(`.job-dl[data-job-id="${jobId}"]`);
+  button?.focus({ preventScroll: true });
+  if (!button || document.activeElement !== button) document.getElementById('btn-day').focus();
 }
 
 function offerPrintLink(jobId) {
@@ -2052,13 +2061,18 @@ function offerPrintLink(jobId) {
   if (!printer) return;
   const modal = document.getElementById('print-link-modal');
   if (!modal.classList.contains('hidden')) return;
+  modal.dataset.jobId = jobId;
   document.getElementById('print-link-message').textContent =
     `Link “${job.name}” when ${printer.name} starts its next print?`;
-  document.getElementById('print-link-confirm').onclick = async () => {
-    if (modal.classList.contains('hidden')) return;
+  const confirm = document.getElementById('print-link-confirm');
+  confirm.onclick = async function confirmPrintLink() {
+    while (pageRefresh) await pageRefresh;
+    if (confirm.onclick !== confirmPrintLink || modal.classList.contains('hidden')) return;
+    const currentPrinter = printers.find(p => p.id === printer.id);
+    if (currentPrinter && !getPrinterLiveStatus(currentPrinter)?.stage) return;
+    const eligible = printerForPrintLink(jobsCache[jobId])?.id === printer.id;
     closeModal(modal.id);
-    if (printerForPrintLink(jobsCache[jobId])?.id !== printer.id) return;
-    if (await applyLinkAction(jobId, 'prelink')) await renderCalendar();
+    if (eligible && await applyLinkAction(jobId, 'prelink', { silentIneligible: true })) await renderCalendar();
   };
   modal.classList.remove('hidden');
   document.getElementById('print-link-cancel').focus();
@@ -2685,7 +2699,7 @@ async function applyLockAction(jobId, action) {
 
 // Apply a chosen link action (link / unlink / prelink / cancel-await) for a
 // job id. Returns true on success; surfaces server rejections via alert.
-async function applyLinkAction(jobId, action) {
+async function applyLinkAction(jobId, action, { silentIneligible = false } = {}) {
   const job = jobsCache[jobId];
   try {
     if (action === 'unlink') {
@@ -2693,15 +2707,14 @@ async function applyLinkAction(jobId, action) {
     } else if (action === 'cancel-await') {
       await api('PATCH', `/api/jobs/${jobId}`, { linked_printer_id: null, status: 'Planned' });
     } else if (action === 'prelink') {
-      await api('PATCH', `/api/jobs/${jobId}`, { linked_printer_id: job?.printerId ?? null, status: 'Awaiting Printer' });
+      const linked = await api('PATCH', `/api/jobs/${jobId}`, { linked_printer_id: job?.printerId ?? null, status: 'Awaiting Printer' });
+      if (silentIneligible && !linked) return false;
     } else {
       await api('PATCH', `/api/jobs/${jobId}`, { linked_printer_id: job?.printerId ?? null, status: 'Printing' });
     }
     return true;
   } catch (err) {
-    let msg = err.message;
-    try { msg = JSON.parse(err.message).error || msg; } catch { /* raw text */ }
-    alert(msg);
+    if (!silentIneligible || (err.status !== 400 && err.status !== 409)) alert(apiErrMsg(err));
     return false;
   }
 }
@@ -4352,7 +4365,12 @@ async function importData(file) {
 // Modal helpers
 // =============================================================================
 function closeModal(id) {
-  document.getElementById(id).classList.add('hidden');
+  const modal = document.getElementById(id);
+  modal.classList.add('hidden');
+  if (id === 'print-link-modal') {
+    document.getElementById('print-link-confirm').onclick = null;
+    focusPrintButton(modal.dataset.jobId);
+  }
   // Every dismissal (X, Close, backdrop, programmatic) invalidates the modal's
   // in-flight GETs, so a late response can neither repaint nor re-show it.
   if (id === 'projects-modal') _plSeq++;
@@ -4964,7 +4982,9 @@ async function confirmAssignProject() {
 function setupListeners() {
   // Refresh all data when the tab comes back to the foreground
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') onPageVisible();
+    if (document.visibilityState === 'visible' && !pageRefresh) {
+      pageRefresh = onPageVisible().catch(console.error).finally(() => { pageRefresh = null; });
+    }
   });
 
   // Clicking the date label opens the native date picker
@@ -5312,8 +5332,19 @@ function setupListeners() {
     })
   );
 
-  // Escape closes any open modal or context menu
   document.addEventListener('keydown', e => {
+    const printLinkModal = document.getElementById('print-link-modal');
+    if (e.key === 'Tab' && !printLinkModal.classList.contains('hidden')) {
+      const cancel = document.getElementById('print-link-cancel');
+      const confirm = document.getElementById('print-link-confirm');
+      if (document.activeElement === (e.shiftKey ? cancel : confirm)
+          || !printLinkModal.contains(document.activeElement)) {
+        e.preventDefault();
+        (e.shiftKey ? confirm : cancel).focus();
+      }
+      return;
+    }
+    // Escape closes any open modal or context menu.
     if (e.key !== 'Escape') return;
     // Lightbox sits on top of the job modal — dismiss it first, leave the modal open.
     const lb = document.getElementById('img-lightbox');

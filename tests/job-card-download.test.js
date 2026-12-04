@@ -12,6 +12,7 @@ const path = require('path');
 
 const HTML = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
 const APP = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+const LINK_STATUSES = fs.readFileSync(path.join(__dirname, '..', 'public', 'linkActiveStatuses.js'), 'utf8');
 const CSS = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'), 'utf8');
 
 const JOBS = [
@@ -24,23 +25,34 @@ const JOBS = [
 ];
 
 let slicerLinkResponse;
+let patchResponse;
+let streams;
 const fetchCalls = [];
 
-function boot(jobs = JOBS) {
+function boot(jobs = JOBS, printers) {
   document.open(); document.write(HTML); document.close();
   window.fetch = (url, opts) => {
     fetchCalls.push([url, opts]);
     if (/\/slicer-link$/.test(url)) return Promise.resolve(slicerLinkResponse);
-    const data = { '/api/jobs': jobs, '/api/closures': [] };
+    if (opts.method === 'PATCH' && patchResponse) return Promise.resolve(patchResponse);
+    const data = {
+      '/api/jobs': jobs, '/api/closures': [], '/api/printers': printers,
+      '/api/jobs/1': { ...jobs[0], status: 'Awaiting Printer', linked_printer_id: 5 },
+    };
     return Promise.resolve({ ok: true, status: 200, text: async () => '', json: async () => data[url] ?? null });
   };
   window.matchMedia = () => ({ matches: false, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} });
   window.requestAnimationFrame = cb => setTimeout(cb, 0);
-  window.EventSource = class { close() {} addEventListener() {} };
+  streams = [];
+  window.EventSource = class {
+    constructor() { streams.push(this); }
+    close() {}
+  };
   window.countAttentionJobs = require('../public/statusCount');
-  window.eval(APP + `
+  window.eval(LINK_STATUSES + '\n' + APP + `
     ;window.__T__ = {
-      renderDay, jobDownloadLink, slicerHref, setupListeners, jobLinkMenuState,
+      renderDay, jobDownloadLink, slicerHref, setupListeners, jobLinkMenuState, applyLinkAction, connectSSE,
+      waitForPageRefresh(){ return pageRefresh; },
       setPrinterStage(stage){ printerStatus['bambulab:test'] = { stage }; },
       setEnv(o){ if(o.printers) printers = o.printers; if(o.navDate) navDate = o.navDate; },
       setOpenRecorder(fn){ openJobModal = fn; },
@@ -103,27 +115,41 @@ describe('Print offers to link on the next printer start', () => {
   const printer = { id: 5, name: 'Test printer', color: '#0088cc', favourite: 1, brand: 'bambulab', bambu_serial: 'test' };
   const job = JOBS[0];
   const dialog = () => document.getElementById('print-link-modal');
+  const cancel = () => document.getElementById('print-link-cancel');
+  const confirm = () => document.getElementById('print-link-confirm');
+  const printButton = () => document.querySelector('.job-dl[data-job-id="1"]');
   const patches = () => fetchCalls.filter(([, opts]) => opts.method === 'PATCH');
+  const flush = () => new Promise(resolve => setTimeout(resolve, 0));
   let download;
+  let documentListeners;
 
   beforeEach(() => {
     fetchCalls.length = 0;
+    patchResponse = null;
+    documentListeners = [];
     jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-07-29T09:00:00Z'));
     download = jest.spyOn(window.HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
     jest.spyOn(window, 'alert').mockImplementation(() => {});
     slicerLinkResponse = { ok: true, status: 200, json: async () => ({ slicer: null, path: '/api/dl/signed/cube.3mf', filename: 'cube.3mf' }) };
   });
-  afterEach(() => jest.restoreAllMocks());
+  afterEach(() => {
+    for (const args of documentListeners) document.removeEventListener(...args);
+    jest.restoreAllMocks();
+  });
 
   async function pressPrint({ stage = 'IDLE', jobFields, otherJob, altKey } = {}) {
     const printedJob = { ...job, ...jobFields };
-    const T = boot(otherJob ? [printedJob, otherJob] : [printedJob]);
+    const T = boot(otherJob ? [printedJob, otherJob] : [printedJob], [printer]);
+    const addListener = jest.spyOn(document, 'addEventListener');
     T.setupListeners();
+    documentListeners = addListener.mock.calls;
+    addListener.mockRestore();
     T.setEnv({ printers: [printer] });
     T.setPrinterStage(stage);
     await T.renderDay();
-    document.querySelector('.job-dl[data-job-id="1"]').dispatchEvent(new MouseEvent('click', { bubbles: true, altKey }));
-    await new Promise(resolve => setTimeout(resolve, 0));
+    printButton().focus();
+    printButton().dispatchEvent(new MouseEvent('click', { bubbles: true, altKey }));
+    await flush();
     return T;
   }
 
@@ -133,18 +159,21 @@ describe('Print offers to link on the next printer start', () => {
     expect(dialog().classList.contains('hidden')).toBe(false);
     expect(dialog().textContent).toContain('Link “Cube v2” when Test printer starts its next print?');
     expect(patches()).toEqual([]);
-    document.getElementById('print-link-confirm').click();
+    const originalPrintButton = printButton();
+    confirm().click();
     expect(dialog().classList.contains('hidden')).toBe(true);
     expect(patches()).toEqual([['/api/jobs/1', expect.objectContaining({
       body: JSON.stringify({ linked_printer_id: 5, status: 'Awaiting Printer' }),
     })]]);
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flush();
+    expect(printButton()).not.toBe(originalPrintButton);
+    expect(document.activeElement).toBe(printButton());
   });
 
   test('Cancel closes the prompt and leaves the job unarmed', async () => {
     await pressPrint();
     expect(dialog().classList.contains('hidden')).toBe(false);
-    document.getElementById('print-link-cancel').click();
+    cancel().click();
     expect(dialog().classList.contains('hidden')).toBe(true);
     expect(download).toHaveBeenCalledTimes(1);
     expect(patches()).toEqual([]);
@@ -177,6 +206,90 @@ describe('Print offers to link on the next printer start', () => {
     document.getElementById('print-link-confirm').click();
     expect(patches()).toEqual([]);
     expect(T.jobLinkMenuState(job)?.action).toBe('link');
+  });
+
+  test.each(['IDLE', 'RUNNING'])('foreground refresh rechecks fresh %s telemetry', async stage => {
+    const T = await pressPrint();
+    T.connectSSE();
+    const originalPrintButton = printButton();
+    jest.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    confirm().click();
+    await T.waitForPageRefresh();
+    await flush();
+    expect(dialog().classList.contains('hidden')).toBe(false);
+    expect(printButton()).not.toBe(originalPrintButton);
+    expect(patches()).toEqual([]);
+    expect(streams).toHaveLength(2);
+    streams[1].onmessage({ data: JSON.stringify({ 'bambulab:test': { stage } }) });
+    confirm().click();
+    await flush();
+    expect(dialog().classList.contains('hidden')).toBe(true);
+    expect(patches()).toHaveLength(stage === 'IDLE' ? 1 : 0);
+    expect(document.activeElement).toBe(printButton());
+    expect(window.alert).not.toHaveBeenCalled();
+  });
+
+  test.each([400, 409])('Print handles eligibility rejection %s silently and manual linking alerts', async status => {
+    const T = await pressPrint();
+    const error = 'Job is no longer eligible';
+    patchResponse = { ok: false, status, text: async () => JSON.stringify({ error }) };
+    confirm().click();
+    await flush();
+    expect(dialog().classList.contains('hidden')).toBe(true);
+    expect(patches()).toHaveLength(1);
+    expect(window.alert).not.toHaveBeenCalled();
+
+    expect(await T.applyLinkAction(1, 'prelink')).toBe(false);
+    expect(window.alert).toHaveBeenCalledWith(error);
+  });
+
+  test('a server failure still alerts in the Print flow', async () => {
+    await pressPrint();
+    patchResponse = { ok: false, status: 500, text: async () => 'Server error' };
+    confirm().click();
+    await flush();
+    expect(window.alert).toHaveBeenCalledWith('Server error');
+  });
+
+  test.each(['Post Printing', 'Done'])('stale %s link does not block the prompt', async status => {
+    await pressPrint({ otherJob: { ...JOBS[1], linked_printer_id: 5, status } });
+    expect(dialog().classList.contains('hidden')).toBe(false);
+  });
+
+  test('Tab wraps in both directions inside the prompt', async () => {
+    await pressPrint();
+    expect(document.activeElement).toBe(cancel());
+    expect(cancel().dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Tab', shiftKey: true, bubbles: true, cancelable: true,
+    }))).toBe(false);
+    expect(document.activeElement).toBe(confirm());
+    expect(confirm().dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Tab', bubbles: true, cancelable: true,
+    }))).toBe(false);
+    expect(document.activeElement).toBe(cancel());
+  });
+
+  test.each([
+    ['Cancel', () => cancel().click()],
+    ['backdrop', () => dialog().click()],
+    ['Escape', () => cancel().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))],
+  ])('%s restores focus to the replacement Print button', async (_label, dismiss) => {
+    const T = await pressPrint();
+    const originalPrintButton = printButton();
+    await T.renderDay();
+    expect(printButton()).not.toBe(originalPrintButton);
+    dismiss();
+    expect(dialog().classList.contains('hidden')).toBe(true);
+    expect(document.activeElement).toBe(printButton());
+    expect(patches()).toEqual([]);
+  });
+
+  test('restores focus to Day when the Print button is gone', async () => {
+    await pressPrint();
+    printButton().remove();
+    cancel().click();
+    expect(document.activeElement).toBe(document.getElementById('btn-day'));
   });
 });
 
