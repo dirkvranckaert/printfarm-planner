@@ -76,7 +76,7 @@ async function api(method, path, body) {
   });
   if (res.status === 401) { location.href = '/login'; return; }
   if (res.status === 404) return null;
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw Object.assign(new Error(await res.text()), { status: res.status });
   return method === 'DELETE' ? null : res.json();
 }
 
@@ -392,6 +392,8 @@ let statusPanelRestored = false;
 let showQueuePanel    = uiPrefGet('showQueuePanel');
 let editingJobStatus  = 'Planned';
 let jobsCache       = {};   // id → job, updated on each full DB fetch
+let jobsRevision    = 0;
+let jobsCacheRevision = 0;
 let lastDragMoved  = false;
 let closures       = [];   // loaded before every render
 let editClosureId  = null;
@@ -410,6 +412,7 @@ let isTouchDevice = false;      // set on first touch event
 let pendingScrollToNow = false; // when true, the next renderDay centres on now
 
 let sseSource = null;            // EventSource for live printer status
+let pageRefresh = null;
 let sseRetryTimer = null;        // setTimeout handle for SSE reconnect
 
 // =============================================================================
@@ -433,12 +436,15 @@ function connectSSE() {
   sseSource.onmessage = (e) => {
     try {
       const updates = JSON.parse(e.data);
-      if (updates.jobsUpdated) { renderCalendar().then(refreshStatusOverviewIfOpen); return; }
+      if (updates.jobsUpdated) jobsRevision++;
       // Server pushes an explicit stageChanged event on every real
       // printer stage transition — always re-render on it. Partial frames
       // from Bambu carry over the old stage (bambu.js:128-160), so the
       // client-side diff is unreliable.
-      if (updates.stageChanged) { renderCalendar().then(refreshStatusOverviewIfOpen); return; }
+      if (updates.jobsUpdated || updates.stageChanged) {
+        renderCalendar().then(refreshStatusOverviewIfOpen).catch(console.error);
+        return;
+      }
       // Fallback: any status frame that carries a `stage` field gets a
       // re-render. renderDay() is idempotent re. scroll position, so this
       // is cheap (stage only ships on transitions from Bambu).
@@ -447,8 +453,9 @@ function connectSSE() {
         if (next && typeof next === 'object' && next.stage !== undefined) stagePresent = true;
       }
       Object.assign(printerStatus, updates);
+      if (stagePresent) pendingPrintLink?.();
       renderTopbarStatus();
-      if (stagePresent) renderCalendar().then(refreshStatusOverviewIfOpen);
+      if (stagePresent) renderCalendar().then(refreshStatusOverviewIfOpen).catch(console.error);
     } catch (_) {}
   };
 
@@ -465,14 +472,12 @@ function connectSSE() {
 // Re-fetch all data and reconnect SSE when the tab becomes visible again.
 // Handles the case where the browser put the SSE stream to sleep in the background.
 async function onPageVisible() {
+  // A new stream sends a snapshot even when no printer stage has changed.
+  printerStatus = {};
+  connectSSE();
   printers = await api('GET', '/api/printers').catch(() => printers);
   await renderCalendar();
   renderTopbarStatus();
-  // Reset the cached per-printer status map so the first SSE frame after
-  // reconnect seeds fresh — prevents stale PAUSE stages from masking a
-  // RUNNING transition that happened while the tab was backgrounded.
-  printerStatus = {};
-  if (!sseSource || sseSource.readyState === EventSource.CLOSED) connectSSE();
 }
 
 async function init() {
@@ -1134,6 +1139,7 @@ async function renderCalendar() {
 
   // Clear mobile printer switcher when not in day view
   if (view !== 'day') document.getElementById('mobile-printer-switcher').innerHTML = '';
+  pendingPrintLink?.();
 
   // Day-view scroll preservation lives entirely inside renderDay() — it
   // captures prevScrollTop right before the innerHTML swap and restores it
@@ -1418,9 +1424,15 @@ async function scheduleFromQueue(jobId) {
 // (day/week/month/upcoming + openStatusOverview) funnels through here, and the
 // live SSE path re-renders via renderCalendar() -> these same renders, so it
 // stays correct too.
-function rebuildJobsCache(allJobs) {
-  jobsCache = {};
-  allJobs.forEach(j => { jobsCache[j.id] = j; });
+async function fetchJobsForCache() {
+  const revision = jobsRevision;
+  const allJobs = await api('GET', '/api/jobs');
+  // An older request may finish after a job update or foreground reconnect.
+  if (revision === jobsRevision) {
+    jobsCache = Object.fromEntries(allJobs.map(job => [job.id, job]));
+    jobsCacheRevision = revision;
+  }
+  return allJobs;
 }
 
 // The body (#day-scroll) loses its vertical scrollbar width from the shared
@@ -1455,12 +1467,9 @@ async function renderDay() {
   if (!printers.length) { renderEmpty(container); return; }
 
   const dayS = new Date(navDate); dayS.setHours(0,0,0,0);
-  const allJobs      = await api('GET', '/api/jobs');
+  const allJobs      = await fetchJobsForCache();
   const scheduledJobs = allJobs.filter(j => !j.queued);
   const jobs          = scheduledJobs.filter(j => overlapsDay(j, navDate));
-
-  // Rebuild jobs cache fresh (prunes deleted jobs — see rebuildJobsCache)
-  rebuildJobsCache(allJobs);
 
   // Detect conflicts across scheduled jobs only (buffer times included)
   const printerMap  = Object.fromEntries(printers.map(p => [p.id, p]));
@@ -1631,6 +1640,7 @@ async function renderDay() {
   // scrollToNow may have applied a centred position during our /api/jobs
   // await, and we want to preserve whatever the user's currently looking at.
   const prevScrollTop = document.getElementById('day-scroll')?.scrollTop ?? 0;
+  const focusedPrintJob = document.activeElement?.closest('.job-dl')?.dataset.jobId;
 
   container.innerHTML = h;
   syncDayHeaderScrollbar();
@@ -1645,6 +1655,7 @@ async function renderDay() {
     if (Math.abs(ideal - PX_PER_MIN) > 0.02) {
       dayScaleCorrecting = true;
       try { await renderDay(); } finally { dayScaleCorrecting = false; }
+      if (focusedPrintJob && document.activeElement === document.body) focusPrintButton(focusedPrintJob);
       return;
     }
   }
@@ -1674,6 +1685,7 @@ async function renderDay() {
   renderMobilePrinterSwitcher(visiblePrinters);
 
   attachDayEvents();
+  if (focusedPrintJob) focusPrintButton(focusedPrintJob);
 }
 
 // Snap a MINUTE offset to the nearest 15-min boundary. Callers convert pixels
@@ -2023,11 +2035,79 @@ async function openJobInSlicer(jobId, plainDownload) {
     const url = location.origin + d.path;
     const isMac = /Mac/i.test(navigator.platform || '') && !/iPhone|iPad/i.test(navigator.userAgent || '');
     const href = plainDownload ? null : slicerHref(d.slicer, url, isMac);
-    if (href) { location.href = href; return; }
-    const a = document.createElement('a');
-    a.href = url; a.download = d.filename;
-    document.body.appendChild(a); a.click(); a.remove();
-  } catch (err) { alert('Could not open 3MF: ' + err.message); }
+    if (href) {
+      location.href = href;
+    } else {
+      const a = document.createElement('a');
+      a.href = url; a.download = d.filename;
+      document.body.appendChild(a); a.click(); a.remove();
+    }
+  } catch (err) { alert('Could not open 3MF: ' + err.message); return; }
+  if (!plainDownload) offerPrintLink(jobId);
+}
+
+let pendingPrintLink = null;
+const printLinksInFlight = new Set();
+
+function printerForPrintLink(job) {
+  if (!job || job.queued || job.linked_printer_id != null
+      || job.status === 'Printing' || job.status === 'Paused') return null;
+  const printer = printers.find(p => p.id === job.printerId);
+  if (!printer || !printerStatusKey(printer)) return null;
+  if (jobLinkMenuState(job)?.action !== 'prelink') return null;
+  if (Object.values(jobsCache).some(j =>
+    j.linked_printer_id === printer.id && LINK_ACTIVE_STATUSES.has(j.status))) return null;
+  return printer;
+}
+
+function focusPrintButton(jobId) {
+  const button = document.querySelector(`.job-dl[data-job-id="${jobId}"]`);
+  button?.focus({ preventScroll: true });
+  if (!button || document.activeElement !== button) document.getElementById('btn-day').focus();
+}
+
+function offerPrintLink(jobId) {
+  if (printLinksInFlight.has(jobId)) return;
+  const job = jobsCache[jobId];
+  const printer = printerForPrintLink(job);
+  const stage = printer && getPrinterLiveStatus(printer)?.stage;
+  if (stage !== 'IDLE' && stage !== 'FINISH') return;
+  const modal = document.getElementById('print-link-modal');
+  if (modal.open) return;
+  modal.dataset.jobId = jobId;
+  document.getElementById('print-link-message').textContent =
+    `Link “${job.name}” when ${printer.name} starts its next print?`;
+  const confirm = document.getElementById('print-link-confirm');
+  function resolvePrintLink() {
+    // With no printers, the prompt can close even if the calendar skipped its jobs fetch.
+    if (pageRefresh || (printers.length && jobsCacheRevision !== jobsRevision)) return;
+    const currentPrinter = printerForPrintLink(jobsCache[jobId]);
+    const samePrinter = currentPrinter?.id === printer.id;
+    const currentStage = samePrinter && getPrinterLiveStatus(currentPrinter)?.stage;
+    if (samePrinter && !currentStage) return;
+    // Closing consumes the intent before any asynchronous PATCH or re-render.
+    closeModal(modal.id);
+    if (samePrinter && (currentStage === 'IDLE' || currentStage === 'FINISH')) {
+      printLinksInFlight.add(jobId);
+      applyLinkAction(jobId, 'prelink', { silentIneligible: true })
+        .then(linked => { if (linked) return renderCalendar(); })
+        .catch(console.error)
+        .finally(() => printLinksInFlight.delete(jobId));
+    }
+  }
+  confirm.disabled = false;
+  confirm.textContent = 'Link job';
+  confirm.onclick = () => {
+    if (pendingPrintLink) return;
+    pendingPrintLink = resolvePrintLink;
+    resolvePrintLink();
+    if (pendingPrintLink) {
+      document.getElementById('print-link-cancel').focus();
+      confirm.disabled = true;
+      confirm.textContent = 'Waiting for printer…';
+    }
+  };
+  modal.showModal();
 }
 
 function attachDayEvents() {
@@ -2245,9 +2325,8 @@ async function renderWeek() {
   const days = Array.from({length:7}, (_,i) => addDays(ws,i));
   const re   = addDays(days[6], 1);
 
-  const allJobs  = await api('GET', '/api/jobs');
+  const allJobs  = await fetchJobsForCache();
   const weekJobs = allJobs.filter(j => !j.queued && overlapsRange(j, ws, re));
-  rebuildJobsCache(allJobs);
   const weekPrinters = printers.filter(p => p.favourite);
   if (!weekPrinters.length) { renderNoVisiblePrinters(container); return; } // after the cache refresh
   const today    = todayMidnight();
@@ -2355,9 +2434,8 @@ async function renderMonth() {
   const days  = Array.from({length: rows * 7}, (_,i) => addDays(gs, i));
   const ge    = addDays(days[days.length - 1], 1);
 
-  const allJobs   = await api('GET', '/api/jobs');
+  const allJobs   = await fetchJobsForCache();
   const monthJobs = allJobs.filter(j => !j.queued && overlapsRange(j, gs, ge));
-  rebuildJobsCache(allJobs);
   const today     = todayMidnight();
 
   let h = '<div class="month-view"><div class="month-grid">';
@@ -2447,8 +2525,7 @@ async function renderUpcoming() {
   const container = document.getElementById('calendar-container');
   if (!printers.length) { renderEmpty(container); return; }
 
-  const allJobs = await api('GET', '/api/jobs');
-  rebuildJobsCache(allJobs);
+  const allJobs = await fetchJobsForCache();
 
   const today = todayMidnight();
   const upcoming = allJobs
@@ -2651,7 +2728,7 @@ async function applyLockAction(jobId, action) {
 
 // Apply a chosen link action (link / unlink / prelink / cancel-await) for a
 // job id. Returns true on success; surfaces server rejections via alert.
-async function applyLinkAction(jobId, action) {
+async function applyLinkAction(jobId, action, { silentIneligible = false } = {}) {
   const job = jobsCache[jobId];
   try {
     if (action === 'unlink') {
@@ -2659,15 +2736,14 @@ async function applyLinkAction(jobId, action) {
     } else if (action === 'cancel-await') {
       await api('PATCH', `/api/jobs/${jobId}`, { linked_printer_id: null, status: 'Planned' });
     } else if (action === 'prelink') {
-      await api('PATCH', `/api/jobs/${jobId}`, { linked_printer_id: job?.printerId ?? null, status: 'Awaiting Printer' });
+      const linked = await api('PATCH', `/api/jobs/${jobId}`, { linked_printer_id: job?.printerId ?? null, status: 'Awaiting Printer' });
+      if (silentIneligible && !linked) return false;
     } else {
       await api('PATCH', `/api/jobs/${jobId}`, { linked_printer_id: job?.printerId ?? null, status: 'Printing' });
     }
     return true;
   } catch (err) {
-    let msg = err.message;
-    try { msg = JSON.parse(err.message).error || msg; } catch { /* raw text */ }
-    alert(msg);
+    if (!silentIneligible || (err.status !== 400 && err.status !== 409)) alert(apiErrMsg(err));
     return false;
   }
 }
@@ -4318,7 +4394,15 @@ async function importData(file) {
 // Modal helpers
 // =============================================================================
 function closeModal(id) {
-  document.getElementById(id).classList.add('hidden');
+  const modal = document.getElementById(id);
+  if (id === 'print-link-modal') {
+    pendingPrintLink = null;
+    document.getElementById('print-link-confirm').onclick = null;
+    modal.close();
+    focusPrintButton(modal.dataset.jobId);
+    return;
+  }
+  modal.classList.add('hidden');
   // Every dismissal (X, Close, backdrop, programmatic) invalidates the modal's
   // in-flight GETs, so a late response can neither repaint nor re-show it.
   if (id === 'projects-modal') _plSeq++;
@@ -4635,11 +4719,10 @@ function refreshStatusOverviewIfOpen() {
 }
 
 async function openStatusOverview() {
-  const [allJobs, allPrinters] = await Promise.all([
-    api('GET', '/api/jobs'),
+  const [, allPrinters] = await Promise.all([
+    fetchJobsForCache(),
     api('GET', '/api/printers'),
   ]);
-  rebuildJobsCache(allJobs);
   printers = allPrinters;
   if (soCollapsed === null) {
     soCollapsed = new Set(SO_STATUS_ORDER.filter(s => !SO_EXPAND_DEFAULT.includes(s)));
@@ -4930,7 +5013,16 @@ async function confirmAssignProject() {
 function setupListeners() {
   // Refresh all data when the tab comes back to the foreground
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') onPageVisible();
+    if (document.visibilityState === 'visible' && !pageRefresh) {
+      jobsRevision++;
+      pageRefresh = onPageVisible().catch(err => {
+        jobsRevision++;
+        console.error(err);
+      }).finally(() => {
+        pageRefresh = null;
+        pendingPrintLink?.();
+      });
+    }
   });
 
   // Clicking the date label opens the native date picker
@@ -5278,9 +5370,14 @@ function setupListeners() {
     })
   );
 
-  // Escape closes any open modal or context menu
+  const printLinkModal = document.getElementById('print-link-modal');
+  printLinkModal.addEventListener('cancel', e => {
+    e.preventDefault();
+    closeModal(printLinkModal.id);
+  });
   document.addEventListener('keydown', e => {
-    if (e.key !== 'Escape') return;
+    // Escape closes any open modal or context menu.
+    if (e.key !== 'Escape' || printLinkModal.open) return;
     // Lightbox sits on top of the job modal — dismiss it first, leave the modal open.
     const lb = document.getElementById('img-lightbox');
     if (lb && lb.style.display !== 'none') { closeImgLightbox(); return; }

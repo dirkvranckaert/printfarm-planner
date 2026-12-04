@@ -15,12 +15,7 @@
 const awaitingPrinter = require('./awaiting-printer');
 const pause = require('./pause');
 const { trimPrevCoolDown } = require('./cooldown-trim');
-
-// Statuses for which a job's linked_printer_id is meaningful. An explicit
-// status change that leaves this set (→ Post Printing / Done / Planned /
-// Awaiting) clears the stale link so the printer is no longer shown busy and
-// the SSE/pause paths never re-grab the job.
-const LINK_ACTIVE_STATUSES = new Set([awaitingPrinter.STATUS, 'Printing', 'Paused']);
+const LINK_ACTIVE_STATUSES = require('./public/linkActiveStatuses');
 
 /**
  * Is a linked job eligible to (re)start printing on the printer's RUNNING edge?
