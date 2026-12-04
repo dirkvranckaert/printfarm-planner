@@ -26,6 +26,7 @@ const JOBS = [
 
 let slicerLinkResponse;
 let patchResponse;
+let jobsResponse;
 let streams;
 const fetchCalls = [];
 
@@ -35,6 +36,7 @@ function boot(jobs = JOBS, printers) {
     fetchCalls.push([url, opts]);
     if (/\/slicer-link$/.test(url)) return Promise.resolve(slicerLinkResponse);
     if (opts.method === 'PATCH' && patchResponse) return Promise.resolve(patchResponse);
+    if (url === '/api/jobs' && jobsResponse) return jobsResponse;
     const data = {
       '/api/jobs': jobs, '/api/closures': [], '/api/printers': printers,
       '/api/jobs/1': { ...jobs[0], status: 'Awaiting Printer', linked_printer_id: 5 },
@@ -126,6 +128,7 @@ describe('Print offers to link on the next printer start', () => {
   beforeEach(() => {
     fetchCalls.length = 0;
     patchResponse = null;
+    jobsResponse = null;
     documentListeners = [];
     jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-07-29T09:00:00Z'));
     download = jest.spyOn(window.HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
@@ -252,6 +255,74 @@ describe('Print offers to link on the next printer start', () => {
     await flush();
     expect(dialog().open).toBe(false);
     expect(patches()).toHaveLength(1);
+  });
+
+  test('jobsUpdated keeps Confirm pending through IDLE until occupancy is refreshed', async () => {
+    const competingJob = { ...JOBS[1] };
+    const T = await pressPrint({ otherJob: competingJob });
+    const refresh = startForegroundRefresh(T);
+    confirm().click();
+    await refresh;
+    let finishJobs;
+    jobsResponse = new Promise(resolve => { finishJobs = resolve; });
+    const jobsFetches = () => fetchCalls.filter(([url]) => url === '/api/jobs').length;
+    const before = jobsFetches();
+    streams[1].onmessage({ data: JSON.stringify({ jobsUpdated: true }) });
+    await flush();
+    expect(jobsFetches()).toBeGreaterThan(before);
+    sendStage('IDLE');
+    expect(dialog().open).toBe(true);
+    expect(patches()).toEqual([]);
+
+    Object.assign(competingJob, { status: 'Awaiting Printer', linked_printer_id: printer.id });
+    jobsResponse = null;
+    finishJobs({ ok: true, json: async () => [job, competingJob] });
+    await flush();
+    expect(dialog().open).toBe(false);
+    expect(patches()).toEqual([]);
+    expect(document.activeElement).toBe(printButton());
+    expect(window.alert).not.toHaveBeenCalled();
+  });
+
+  test('failed foreground jobs refresh preserves Confirm until a fresh jobs fetch succeeds', async () => {
+    const T = await pressPrint();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    jobsResponse = Promise.resolve({ ok: false, status: 500, text: async () => 'Jobs unavailable' });
+    const refresh = startForegroundRefresh(T);
+    confirm().click();
+    await refresh;
+    expect(console.error).toHaveBeenCalledWith(expect.objectContaining({ message: 'Jobs unavailable' }));
+
+    jobsResponse = null;
+    sendStage('IDLE');
+    expect(dialog().open).toBe(true);
+    expect(patches()).toEqual([]);
+    await flush();
+    expect(dialog().open).toBe(false);
+    expect(patches()).toHaveLength(1);
+    expect(document.activeElement).toBe(printButton());
+  });
+
+  test('Print downloads again while a link PATCH is pending and can retry after it settles', async () => {
+    await pressPrint();
+    let finishPatch;
+    patchResponse = new Promise(resolve => { finishPatch = resolve; });
+    confirm().click();
+    expect(patches()).toHaveLength(1);
+
+    printButton().click();
+    await flush();
+    expect(download).toHaveBeenCalledTimes(2);
+    expect(dialog().open).toBe(false);
+    expect(patches()).toHaveLength(1);
+
+    finishPatch({ ok: false, status: 409, text: async () => 'Job is no longer eligible' });
+    await flush();
+    printButton().click();
+    await flush();
+    expect(dialog().open).toBe(true);
+    expect(patches()).toHaveLength(1);
+    expect(window.alert).not.toHaveBeenCalled();
   });
 
   test.each(['during REST refresh', 'after REST refresh'])('Cancel %s drops intent before eligible telemetry', async timing => {
